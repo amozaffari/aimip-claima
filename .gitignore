@@ -13,3 +13,8 @@ dist/
 *.token
 *.pem
 *credentials*.json
+
+# Local agent state and credentials (never commit)
+.secrets/
+.hermes/
+.claude/settings.local.json
