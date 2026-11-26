@@ -97,6 +97,21 @@ then `aimip submit`: job 49420823 completed (exit 0) in 2 min 15 s on one H100, 
   Short time limits help. `acc_debug` allows one submitted job per user (`MaxSubmitPU=1`), so a job already
   waiting there blocks the next one.
 
+## Emulator environment (`--with-emu`, 2026-11-26)
+
+Installed on alogin4 (the login node with internet) by rerunning the installer on the existing prefix:
+`MAX_JOBS=4 install/install-native.sh --prefix DIR --site mn5 --account ACCOUNT --python PYTHON3.12 --with-emu`.
+
+- No batch job was needed. Login nodes stop any single process after 300 s of CPU (`ulimit -t 300`), but the
+  CUDA HEALPix kernel of earth2grid is compiled by many short compiler processes (GCC 11.5, nvcc 13.0 from pip),
+  each well under the limit. `MAX_JOBS=4` keeps the parallel build small on a shared login node.
+- The rerun left the main environment as it was (all requirements already met) and rewrote `site.json` from the
+  `mn5` preset (same settings; `run_root` keeps `${USER}`, which the launcher fills in).
+- `venv-emu` is 6.9 GB. The import checks passed (`AIMIP_EMU_OK`, `AIMIP_GEOARCHES_OK`), 451 tests passed, and
+  `aimip doctor` reports `emu=ready`.
+- The installer prints "Could not import pad from earth2grid.healpix" while checking the main environment: fme
+  2026.10 looks for earth2grid there as an optional extra. It is harmless; earth2grid is in `venv-emu`.
+
 ## Still to check
 
-- `--with-emu` (DLESyM, ArchesClimate-SSP) compiles a CUDA kernel, which needs a batch job; it is not installed yet.
+- A short run of an emulator model (DLESyM, ArchesWeather) on a GPU node; their weights are not fetched yet.
