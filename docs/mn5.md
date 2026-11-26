@@ -83,11 +83,20 @@ then `aimip submit`: job 49144909 completed (exit 0) in 7 min 11 s on one H100 (
 
 - MN5 accepted one GPU with 20 cores (`--hint=nomultithread`, no `--mem`) on partition `acc`. Slurm gave it 40 CPUs
   (20 cores, 2 threads each) and 125 000 MB of memory, and recorded `billing=40`, not a whole node.
-- The forward pass took 266 s for 8 steps (33 s per step), which is very slow for ACE2 on an H100. With so few steps
-  this may be one-time start-up cost on the first step; a longer run (for example one month, 124 steps) will show
-  the steady speed.
+- The forward pass took 266 s for 8 steps (33 s per step). The one-month run below shows this was start-up cost,
+  not the steady speed.
+
+## Speed: one month of ACE2 (2026-11-26)
+
+`aimip run ace2-era5 --start 1979-01-01T00:00:00 --steps 124 --name mn5-speed-1m --qos acc_ehpc --time 01:30:00 --submit`
+then `aimip submit`: job 49420823 completed (exit 0) in 2 min 15 s on one H100, `billing=40` again.
+
+- The forward pass took 10.5 s for 124 steps (0.085 s per step); fme reports 4.85 steps per second overall,
+  including 12 s of initialization. One model year (1460 steps) is about 2 minutes of forward pass.
+- Queue: Slurm first estimated a start 3 days out, but the 1 h 30 job started about 2.5 hours after submission.
+  Short time limits help. `acc_debug` allows one submitted job per user (`MaxSubmitPU=1`), so a job already
+  waiting there blocks the next one.
 
 ## Still to check
 
-- The steady per-step speed of ACE2 on MN5 (see above).
 - `--with-emu` (DLESyM, ArchesClimate-SSP) compiles a CUDA kernel, which needs a batch job; it is not installed yet.
