@@ -112,6 +112,18 @@ Installed on alogin4 (the login node with internet) by rerunning the installer o
 - The installer prints "Could not import pad from earth2grid.healpix" while checking the main environment: fme
   2026.10 looks for earth2grid there as an optional extra. It is harmless; earth2grid is in `venv-emu`.
 
+## First emulator run: one year of DLESyM-AIMIP (2026-11-27)
+
+`aimip fetch -m dlesym-aimip` on alogin4 (4.6 GiB, mostly the 4.3 GiB AIMIP forcing from Zenodo at about 3 MB/s;
+an interrupted download resumes from its `.part` file), then
+`aimip run dlesym-aimip --start 1978-10-03T00:00:00 --steps 1460 --name mn5-dlesym-1y --qos acc_debug --time 00:45:00 --submit`
+on alogin4 (it stages the ERA5 initial state from ARCO-ERA5 in about 2 minutes) and `aimip submit`.
+
+- Job 49446453 completed (exit 0) in 2 min 34 s on one H100 (`billing=40`); the emulator process ran 137 s
+  for one model year, with the CUDA HEALPix padding kernel (`healpix_pad_backend: cuda`).
+- 13 monthly means were written for the atmosphere and the ocean (`atmosphere/`, `ocean/`), so every month was
+  finite and in range.
+
 ## Still to check
 
-- A short run of an emulator model (DLESyM, ArchesWeather) on a GPU node; their weights are not fetched yet.
+- ArchesWeather and ArchesClimate-SSP runs; their weights are not fetched yet.
