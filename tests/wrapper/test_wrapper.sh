@@ -112,6 +112,15 @@ grep -q SYNTHETIC_SECRET_123 "$FAKE_LOG.argv" && bad "key in argv (chat)" || ok 
 grep -q "^APPTAINERENV_GEMINI_API_KEY=SYNTHETIC_SECRET_123" "$FAKE_LOG.env" && ok "chat gets the key via APPTAINERENV_" || bad "chat did not get the key"
 # Empty arrays under set -u (bash 3.2)
 "$P/bin/aimip" --version >/dev/null 2>&1 && ok "--version with no arrays filled" || bad "--version failed under $BASH_VERSION"
+# --unsquash only when the installer wrote UNSQUASH=1 (its default on aarch64 hosts)
+"$P/bin/aimip" models >/dev/null 2>&1
+grep -qx -- "--unsquash" "$FAKE_LOG.argv" && bad "--unsquash passed without UNSQUASH=1" || ok "no --unsquash unless UNSQUASH=1"
+sed -e "s#@PREFIX@#$P#" -e "s#@RUNTIME@#apptainer#" -e "s#@RUNTIME_BIN@#$W/fakebin/fakert#" -e "s#@IMAGE@#$P/img.sif#" \
+    -e "s#@SCHEDULER@#slurm#" -e "s#@RUN_ROOT@#$W/runs#" -e "s#@EXTRA_RO@##" -e "s#@UNSQUASH@#1#" "$H/container/aimip-wrapper.in" > "$P/bin/aimip-unsq"
+chmod +x "$P/bin/aimip-unsq"; rm -f "$FAKE_LOG.argv"
+"$P/bin/aimip-unsq" models >/dev/null 2>&1
+[ "$(sed -n 2p "$FAKE_LOG.argv" 2>/dev/null)" = exec ] && [ "$(sed -n 3p "$FAKE_LOG.argv" 2>/dev/null)" = --unsquash ] \
+  && ok "UNSQUASH=1 runs the image with exec --unsquash" || bad "UNSQUASH=1 did not pass --unsquash after exec"
 # Apptainer --env values must never contain commas (apptainer splits --env KEY=VAL on commas)
 mkdir -p "$W/docbin"
 for ucmd in id mkdir head tr cut dirname ls awk sed sha256sum shasum; do
@@ -210,6 +219,20 @@ else
   bad "local submit without setsid/python3 rc=$noses_rc err=$noses_err"
 fi
 [ ! -e "$W/runs/r_noses/local.pid" ] && ok "no local.pid written when session launcher is missing" || bad "local.pid written despite missing session launcher"
+# Direct access to the image: container-cmd prints the command and runs nothing; container-shell opens a shell
+rm -f "$FAKE_LOG.argv"
+cc_out=$("$P/bin/aimip" container-cmd models --json 2>&1); cc_rc=$?
+case "$cc_out" in *"fakert -s exec"*" --nv "*"img.sif python -B -m aimip models --json"*) cc_ok=1;; *) cc_ok=0;; esac
+[ $cc_rc = 0 ] && [ $cc_ok = 1 ] && ok "container-cmd prints the container command" || bad "container-cmd rc=$cc_rc out=$cc_out"
+case "$cc_out" in *"AIMIP_DATA="*) ok "container-cmd shows the environment";; *) bad "container-cmd without AIMIP_DATA";; esac
+[ ! -e "$FAKE_LOG.argv" ] && ok "container-cmd runs nothing" || bad "container-cmd ran the runtime"
+for hc in submit cancel watch status logs ls chat ui; do
+  "$P/bin/aimip" container-cmd $hc x >/dev/null 2>&1 && bad "container-cmd $hc accepted" || ok "container-cmd refuses $hc"
+done
+GEMINI_API_KEY=SYNTHETIC_SECRET_123 "$P/bin/aimip" container-cmd models 2>&1 | grep -q SYNTHETIC_SECRET_123 && bad "container-cmd printed a key" || ok "container-cmd prints no key"
+rm -f "$FAKE_LOG.argv"; "$P/bin/aimip" container-shell </dev/null >/dev/null 2>&1
+[ "$(sed -n 2p "$FAKE_LOG.argv" 2>/dev/null)" = shell ] && grep -qx -- "$P/img.sif" "$FAKE_LOG.argv" && grep -qx -- "$P/data:$P/data:rw" "$FAKE_LOG.argv" && ok "container-shell opens a shell in the image with writable data mount" || bad "container-shell argv: $(tr '\n' ' ' < "$FAKE_LOG.argv" 2>/dev/null)"
+"$P/bin/aimip" container-shell extra >/dev/null 2>&1 && bad "container-shell accepted arguments" || ok "container-shell takes no arguments"
 echo "WRAPPER_TESTS pass=$pass fail=$fail bash=$BASH_VERSION"
 case "$W" in */aimip-wtest.*) rm -rf "$W";; esac
 [ $fail = 0 ]

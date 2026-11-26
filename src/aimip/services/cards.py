@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import os
 import re
 from typing import Any
@@ -11,7 +12,7 @@ import yaml
 from ..errors import ValidationError
 from ..validators import validate_safe_path
 from .approval import format_bytes
-from .types import ResolvedPlan, RunSpec, coerce_bool, coerce_optional_int
+from .types import ResolvedPlan, RunSpec, coerce_bool, coerce_optional_int, coerce_outputs
 
 _ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _ANSI_OSC_RE = re.compile(r"\x1b\].*?(?:\x07|\x1b\\)", re.DOTALL)
@@ -34,6 +35,7 @@ ALLOWED_CONFIG_KEYS: frozenset[str] = frozenset(
         "out",
         "monthly",
         "prediction",
+        "outputs",
         "mode",
         "resources",
         "partition",
@@ -193,6 +195,7 @@ def merge_config_and_cli(
     out_raw = _pick("out")
     monthly_raw = _pick("monthly", True)
     pred_raw = _pick("prediction", False)
+    outputs_raw = _pick("outputs")
     mode_raw = _pick("mode", "slurm")
 
     if merged_res.get("cpus_per_task") is not None:
@@ -216,6 +219,7 @@ def merge_config_and_cli(
         out=str(out_raw) if out_raw is not None else None,
         monthly=coerce_bool(monthly_raw, "monthly", default=True),
         prediction=coerce_bool(pred_raw, "prediction", default=False),
+        outputs=coerce_outputs(outputs_raw),
         resources=merged_res,
         mode=str(mode_raw),
         config_file=validate_safe_path(
@@ -226,6 +230,18 @@ def merge_config_and_cli(
         else None,
         cli_overrides=tuple(overrides),
     )
+
+
+def _hms_seconds(value: str) -> int:
+    """Slurm time `[D-]HH:MM:SS` in seconds (0 if unparsable)."""
+    try:
+        days, _, hms = value.rpartition("-")
+        parts = [int(p) for p in hms.split(":")]
+        while len(parts) < 3:
+            parts.insert(0, 0)
+        return int(days or 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
+    except ValueError:
+        return 0
 
 
 def render_plan_card(plan: ResolvedPlan, *, is_tty: bool = False) -> str:
@@ -241,7 +257,12 @@ def render_plan_card(plan: ResolvedPlan, *, is_tty: bool = False) -> str:
         inputs_line = f"{n_cached} cached, 0 to fetch (0 B)"
     else:
         if all(a.prospective for a in plan.missing_assets):
-            src_hint = "ARCO-ERA5" if plan.family == "e2s-dlesym" else "staging source"
+            if plan.family == "e2s-dlesym":
+                src_hint = "ARCO-ERA5"
+            elif plan.family == "samudra":
+                src_hint = "OSN (m2lines-pubs/Samudra)"
+            else:
+                src_hint = "staging source"
         else:
             src_hint = "Hugging Face / Zenodo"
         inputs_line = (
@@ -259,7 +280,16 @@ def render_plan_card(plan: ResolvedPlan, *, is_tty: bool = False) -> str:
             f"gres={res.get('gres') or '<none>'} wall={res.get('time')} "
             f"(~{res.get('gpu_hours_estimate', 0):.3f} GPU-h; basis: {basis})"
         )
-        if res.get("walltime_capped"):
+        over = float(res.get("gpu_hours_estimate") or 0) * 3600 > _hms_seconds(str(res.get("time") or ""))
+        if plan.family == "geoarches" and (res.get("walltime_capped") or over):
+            # ArchesWeather writes its monthly files and restart.nc only when the run ends.
+            res_line += (
+                (f" [CAPPED from {res.get('walltime_uncapped')}: " if res.get("walltime_capped") else " [")
+                + "outputs and restart.nc are written only at the end, so a job stopped at the limit keeps nothing"
+                + ("; the expected time exceeds the wall time: use fewer steps or members per run" if over else "")
+                + "]"
+            )
+        elif res.get("walltime_capped"):
             res_line += (
                 f" [CAPPED from {res.get('walltime_uncapped')}: job may stop before end; continue from restart.nc]"
             )
@@ -274,6 +304,37 @@ def render_plan_card(plan: ResolvedPlan, *, is_tty: bool = False) -> str:
             f"start={plan.start_time[:10]}, calendar={plan.calendar})"
         )
         ic_line = "2015-02 IPSL scenario state (previous 2015-01)"
+    elif plan.family == "geoarches":
+        first_day = (datetime.date.fromisoformat(plan.start_time[:10]) + datetime.timedelta(days=1)).isoformat()
+        period_line = (
+            f"outputs {first_day} .. {plan.end_time[:10]}  ({plan.steps} daily steps / monthly means, "
+            f"start={plan.start_time[:10]}, calendar={plan.calendar})"
+        )
+        ic_line = (
+            f"restart of a previous run (states of {plan.start_time[:10]} and the day before): {plan.ic_source}"
+            if plan.spec.ic
+            else "ERA5 daily-mean state of 1978-09-30 (previous 1978-09-29), Zenodo 22795233"
+        )
+    elif plan.family == "md":
+        period_line = (
+            f"outputs {plan.start_time[:7]} .. {plan.end_time[:7]}  "
+            f"({plan.steps} monthly steps / single monthly states, calendar={plan.calendar})"
+        )
+        ic_line = f"{plan.ic_source or 'user --ic NetCDF'} @ {plan.start_time[:10]}"
+        if not plan.ic_checked:
+            ic_line += " (not staged yet; pass --ic <path.nc> or stage before prepare)"
+    elif plan.family == "cbottle":
+        period_line = (
+            f"{plan.start_time} -> {plan.end_time}  "
+            f"({plan.steps} daily synoptic draws, batch_size=4, calendar={plan.calendar})"
+        )
+        ic_line = "none (conditional state generator without state memory)"
+    elif plan.family == "sdyff":
+        period_line = (
+            f"repeating cycle from {plan.start_time[:10]}  "
+            f"({plan.steps} steps, dt=6h, coarsen_factor=4 -> nominal cycle months 0001-.., calendar={plan.calendar})"
+        )
+        ic_line = f"{plan.ic_source or 'FV3GFS 2021 reference cycle'} @ {plan.start_time}"
     else:
         period_line = (
             f"{plan.start_time} -> {plan.end_time}  "
@@ -296,10 +357,24 @@ def render_plan_card(plan: ResolvedPlan, *, is_tty: bool = False) -> str:
         outputs_line = "monthly means (monthly_mean_predictions.nc) + full step predictions (--prediction: large output)"
     elif plan.spec.prediction:
         outputs_line = "full step predictions only (--prediction: large output; monthly means disabled)"
+    elif plan.spec.monthly and plan.family == "geoarches":
+        outputs_line = "monthly means (monthly_mean_predictions.nc; pressure levels in monthly_levels.nc) + restart.nc"
     elif plan.spec.monthly:
         outputs_line = "monthly means (monthly_mean_predictions.nc)"
     else:
         outputs_line = "restart state only (restart.nc)"
+    extra_outputs = list((plan.canonical_payload or {}).get("outputs") or [])
+    if extra_outputs:
+        from ..outputs import describe_outputs, output_grid
+        from .metadata import MODEL_CARDS
+
+        grid_cells, level_names, n_levels = output_grid(plan.family)
+        if grid_cells is None:
+            grid_m = re.match(r"\s*(\d+)\s*x\s*(\d+)", str((MODEL_CARDS.get(plan.model) or {}).get("grid") or ""))
+            grid_cells = int(grid_m.group(1)) * int(grid_m.group(2)) if grid_m else None
+        extra_lines = describe_outputs(extra_outputs, members=int(plan.members or 1), grid_cells=grid_cells,
+                                       level_names=level_names, n_levels=n_levels)
+        outputs_line = outputs_line + "".join(f"\n               + {line}" for line in extra_lines)
     digest_line = (
         f"  digest:      {plan.short_digest}  (approval prefix: {plan.approval_prefix}; "
         "prospective prepare stage — final submit digest after staging)"
@@ -334,13 +409,20 @@ def render_plan_card(plan: ResolvedPlan, *, is_tty: bool = False) -> str:
     return "\n".join(lines)
 
 
-def render_show_card(card: dict[str, Any], *, include_examples: bool = False) -> str:
+def render_show_card(card: dict[str, Any], *, include_examples: bool = False, all_variables: bool = False) -> str:
     """Format `services.show(model)` for terminal output."""
+    from ..model_variables import full_listing, summary
+
     fsets = ", ".join(
         f"{fs['name']} ({fs['window'][0][:10]}..{fs['window'][1][:10]})"
         for fs in card.get("forcing_sets", [])
     )
-    step_label = "1mo step" if card.get("family") == "arches" else f"{card['timestep_hours']}h step"
+    if card.get("family") in ("arches", "md"):
+        step_label = "1mo step"
+    elif card.get("family") == "cbottle":
+        step_label = "conditional generator (1d synoptic draws, no time step)"
+    else:
+        step_label = f"{card['timestep_hours']}h step"
     ver_note = f", verified on {card['verified_on']}" if card.get("verified_on") else ""
     lines = [
         f"{card['name']} — {card['title']}",
@@ -354,6 +436,12 @@ def render_show_card(card: dict[str, Any], *, include_examples: bool = False) ->
             else []
         ),
         f"  outputs:     {', '.join(card.get('outputs', [])) or '(not recorded)'}",
+        *(
+            [f"  variables:   {line}" if i == 0 else f"               {line}"
+             for i, line in enumerate(full_listing(card["name"]))]
+            if all_variables
+            else [f"  variables:   {summary(card['name']) or '(not recorded)'}"]
+        ),
         f"  installed:   {'yes' if card.get('installed') else 'no'} ({card.get('cached_files', 0)}/{card.get('total_files', 0)} files, ~{format_bytes(card.get('total_bytes', 0))})",
         f"  cost:        {card['cost_note']}",
         f"  licence:     {card['licence']}",

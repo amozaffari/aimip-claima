@@ -1,4 +1,4 @@
-"""Shared AIMIP application service layer (`src/aimip/services/`).
+"""Shared aimip-claima application service layer (`src/aimip/services/`).
 
 Used directly in-process by the CLI (`aimip`), the LangGraph assistant (`aimip chat`),
 and the MCP server (`aimip mcp`). Neither the agent nor MCP shells out to `aimip`.
@@ -6,7 +6,7 @@ and the MCP server (`aimip mcp`). Neither the agent nor MCP shells out to `aimip
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import dataclasses
 import datetime
 import fcntl
@@ -25,6 +25,8 @@ from typing import Any, NoReturn
 import yaml
 
 from .. import __version__
+from ..cbottle import CBOTTLE_SEED_SCHEME
+from ..model_variables import variables_of
 from ..errors import (
     AimipError,
     ApprovalError,
@@ -395,8 +397,14 @@ def models(
         data_dir=resolved_data,
     )
 
-    allowed_tasks = sorted({card_for_model(m)["task"] for m in catalog} | {"amip", "slab-ocean", "coupled", "scenario"})
-    allowed_families = sorted({spec.family for spec in catalog.values()} | {"fme", "e2s-dlesym", "arches", "emu"})
+    allowed_tasks = sorted(
+        {card_for_model(m)["task"] for m in catalog}
+        | {"amip", "slab-ocean", "coupled", "scenario", "ocean", "generator"}
+    )
+    allowed_families = sorted(
+        {spec.family for spec in catalog.values()}
+        | {"fme", "e2s-dlesym", "arches", "geoarches", "samudra", "md", "camulator", "cbottle", "sdyff", "emu"}
+    )
     allowed_statuses = ["certified", "runs", "experimental"]
 
     if task is not None and task not in allowed_tasks:
@@ -437,7 +445,11 @@ def models(
         fam_match = (
             family is None
             or spec.family == family
-            or (family == "emu" and spec.family in ("e2s-dlesym", "arches"))
+            or (
+                family == "emu"
+                and spec.family
+                in ("e2s-dlesym", "arches", "geoarches", "samudra", "md", "camulator", "cbottle", "sdyff")
+            )
         )
         if not fam_match:
             continue
@@ -452,7 +464,16 @@ def models(
             continue
 
         ic_times: list[str] = []
-        for ic_p in spec.ic_files:
+        ic_candidates = list(spec.ic_files)
+        if not ic_candidates and spec.family == "md" and resolved_data:
+            md_ic_dir = os.path.join(resolved_data, "inputs", spec.name, "ic")
+            if os.path.isdir(md_ic_dir) and not os.path.islink(md_ic_dir):
+                for fname in sorted(os.listdir(md_ic_dir)):
+                    if fname.endswith(".nc"):
+                        cand = os.path.join(md_ic_dir, fname)
+                        if os.path.isfile(cand) and not os.path.islink(cand):
+                            ic_candidates.append(cand)
+        for ic_p in ic_candidates:
             if os.path.isfile(ic_p):
                 try:
                     info = inspect_ic_file(ic_p)
@@ -537,7 +558,9 @@ def show(
         lock_files = {}
 
     missing = model_has_missing_files(spec, data_dir=resolved_data)
-    total_files = len(spec.required_files) + (1 if spec.family == "arches" else 0)
+    total_files = len(spec.required_files) + (
+        1 if spec.family in ("arches", "md", "camulator", "sdyff") else 0
+    )
     cached_files = max(0, total_files - len(missing))
     total_bytes = sum(
         int((lock_files.get(rel) or {}).get("size") or 0) for rel in spec.required_files
@@ -564,6 +587,7 @@ def show(
         "forcing_sets": [fs.to_dict() for fs in spec.forcing_sets],
         "ic_provenance": get_model_ic_provenance(spec.name),
         "outputs": card["outputs"],
+        "variables": variables_of(spec.name),
         "cost_note": card["cost_note"],
         "limitations": card["limitations"],
         "notes": spec.notes,
@@ -770,7 +794,18 @@ def plan(
         # a QOS stay exactly as they were.
         resources_dict["qos"] = slurm_opts.qos
 
-    emu_py = (os.environ.get("AIMIP_EMU_PYTHON") or "").strip() if model_spec.family != "fme" else None
+    emu_py = (
+        (
+            os.environ.get("AIMIP_CAMULATOR_PYTHON")
+            if model_spec.family == "camulator"
+            else (
+                os.environ.get("AIMIP_SDYFF_PYTHON")
+                if model_spec.family == "sdyff"
+                else os.environ.get("AIMIP_EMU_PYTHON")
+            )
+        )
+        or ""
+    ).strip() if model_spec.family != "fme" else None
     fme_overlay = (
         (os.environ.get("AIMIP_FME_2026_10_OVERLAY") or "").strip()
         if (model_spec.family == "fme" and model_spec.fme_version == "2026.10.0")
@@ -780,6 +815,46 @@ def plan(
         (os.environ.get("AIMIP_ARCHES_CODE") or "").strip()
         if model_spec.family == "arches"
         else None
+    )
+    samudra_source_override = (
+        (os.environ.get("AIMIP_SAMUDRA_SOURCE") or "").strip()
+        if model_spec.family == "samudra"
+        else None
+    )
+    md15_code_override = (
+        (os.environ.get("AIMIP_MD15_CODE") or "").strip()
+        if model_spec.family == "md"
+        else None
+    )
+    camulator_code_override = (
+        (os.environ.get("AIMIP_CAMULATOR_CODE") or "").strip()
+        if model_spec.family == "camulator"
+        else None
+    )
+    sdyff_code_override = (
+        (os.environ.get("AIMIP_SDYFF_CODE") or "").strip()
+        if model_spec.family == "sdyff"
+        else None
+    )
+    cbottle_sampling_meta = (
+        {
+            "batch_size": 4,
+            "cadence": "daily_synoptic",
+            "date_order": "chronological",
+            "seed_scheme": CBOTTLE_SEED_SCHEME,
+        }
+        if model_spec.family == "cbottle"
+        else {}
+    )
+    sdyff_cycle_meta = (
+        {
+            "coarsen_factor": 4,
+            "calendar_note": (
+                "repeating single-year SST cycle; year numbers are nominal cycle indices, not historical calendar years"
+            ),
+        }
+        if model_spec.family == "sdyff"
+        else {}
     )
 
     runtime_identity: dict[str, Any] = {
@@ -793,6 +868,28 @@ def plan(
         "emu_python": emu_py or None,
         "fme_overlay": fme_overlay or None,
         "arches_code_override": arches_code_override or None,
+        **(
+            {"samudra_source_override": samudra_source_override}
+            if samudra_source_override
+            else {}
+        ),
+        **(
+            {"md15_code_override": md15_code_override}
+            if md15_code_override
+            else {}
+        ),
+        **(
+            {"camulator_code_override": camulator_code_override}
+            if camulator_code_override
+            else {}
+        ),
+        **(
+            {"sdyff_code_override": sdyff_code_override}
+            if sdyff_code_override
+            else {}
+        ),
+        **cbottle_sampling_meta,
+        **sdyff_cycle_meta,
     }
 
     fs_obj = validated.get("forcing_set")
@@ -827,6 +924,7 @@ def plan(
         "lora_sha256": validated.get("lora_sha256"),
         "monthly": bool(spec.monthly),
         "prediction": bool(spec.prediction),
+        "outputs": list(validated.get("outputs") or []),
         "mode": spec.mode,
         "output_dir": output_dir,
         "resources": {
@@ -847,6 +945,28 @@ def plan(
             "emu_python": runtime_identity["emu_python"],
             "fme_overlay": runtime_identity["fme_overlay"],
             "arches_code_override": runtime_identity["arches_code_override"],
+            **(
+                {"samudra_source_override": samudra_source_override}
+                if samudra_source_override
+                else {}
+            ),
+            **(
+                {"md15_code_override": md15_code_override}
+                if md15_code_override
+                else {}
+            ),
+            **(
+                {"camulator_code_override": camulator_code_override}
+                if camulator_code_override
+                else {}
+            ),
+            **(
+                {"sdyff_code_override": sdyff_code_override}
+                if sdyff_code_override
+                else {}
+            ),
+            **cbottle_sampling_meta,
+            **sdyff_cycle_meta,
         },
         "asset_locks": {
             f"{a.role}:{a.path}": a.sha256
@@ -937,6 +1057,96 @@ def _raise_no_fetch_missing_assets(spec: RunSpec, resolved: ResolvedPlan) -> NoR
         field="model",
         next_command=f"aimip run {spec.model} --start {resolved.start_time} --steps {resolved.steps}",
     )
+
+
+def _verify_prepared_source_tree_matches_plan(
+    run_dir: str,
+    manifest: Mapping[str, Any],
+    resolved_plan: ResolvedPlan,
+    *,
+    resolved_data: str | None,
+) -> None:
+    """Require prepared job/manifest source identity (`code_dir` + `code_tree_sha256`) to equal *resolved_plan*'s `source_tree` asset."""
+    source_tree_assets = [a for a in resolved_plan.assets if a.role == "source_tree"]
+    has_manifest_source = (
+        manifest.get("code_dir") is not None or manifest.get("code_tree_sha256") is not None
+    )
+
+    job_has_source = False
+    job_dir = ""
+    job_sha = ""
+    if resolved_plan.family != "fme":
+        cfg_file = os.path.join(run_dir, "config.yaml")
+        if os.path.isfile(cfg_file) and not os.path.islink(cfg_file):
+            try:
+                with open(cfg_file, encoding="utf-8") as cfh:
+                    job_doc = json.load(cfh)
+                if isinstance(job_doc, Mapping) and (
+                    job_doc.get("code_dir") is not None or job_doc.get("code_tree_sha256") is not None
+                ):
+                    job_has_source = True
+                    job_dir = str(job_doc.get("code_dir") or "")
+                    job_sha = str(job_doc.get("code_tree_sha256") or "").strip().lower()
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ApprovalError(
+                    f"Corrupted config.yaml in {run_dir}: {exc}",
+                    field="source_tree",
+                ) from exc
+
+    if not source_tree_assets and not has_manifest_source and not job_has_source:
+        return
+
+    if len(source_tree_assets) != 1:
+        raise ApprovalError(
+            "Plan changed, approve again (prepared source_tree provenance does not match final plan).",
+            field="source_tree",
+        )
+    st_asset = source_tree_assets[0]
+    plan_sha = str(st_asset.sha256 or "").strip().lower()
+    if not st_asset.path or not _HEX64_DIGEST_RE.match(plan_sha) or st_asset.prospective:
+        raise ApprovalError(
+            "Plan changed, approve again (final plan source_tree asset is incomplete).",
+            field="source_tree",
+        )
+
+    if has_manifest_source or job_has_source:
+        if not has_manifest_source:
+            raise ApprovalError(
+                "Plan changed, approve again (aimip-manifest.json omits source_tree identity present in config.yaml).",
+                field="source_tree",
+            )
+        prep_dir = str(manifest.get("code_dir") or "")
+        prep_sha = str(manifest.get("code_tree_sha256") or "").strip().lower()
+        if job_has_source and (job_dir != prep_dir or job_sha != prep_sha):
+            raise ApprovalError(
+                "Plan changed, approve again (config.yaml source_tree identity differs from aimip-manifest.json).",
+                field="source_tree",
+            )
+    elif resolved_plan.family == "arches":
+        from ..setup_data import ARCHES_CODE_REL_DIR, ARCHES_TREE_SHA256
+
+        prep_dir = (
+            os.path.join(resolved_data, ARCHES_CODE_REL_DIR)
+            if resolved_data
+            else ARCHES_CODE_REL_DIR
+        )
+        prep_sha = ARCHES_TREE_SHA256.lower()
+    else:
+        raise ApprovalError(
+            f"Plan changed, approve again (prepared manifest for {resolved_plan.family} omits source_tree identity).",
+            field="source_tree",
+        )
+
+    if (
+        not prep_dir
+        or not _HEX64_DIGEST_RE.match(prep_sha)
+        or prep_dir != st_asset.path
+        or prep_sha != plan_sha
+    ):
+        raise ApprovalError(
+            "Plan changed, approve again (source_tree path or SHA-256 changed during preparation).",
+            field="source_tree",
+        )
 
 
 def prepare(
@@ -1108,6 +1318,12 @@ def prepare(
             from ..lora import sha256_file
 
             trusted_out = check_trusted_run_dir(canonical_out)
+            _verify_prepared_source_tree_matches_plan(
+                trusted_out,
+                manifest,
+                final_plan,
+                resolved_data=resolved_data,
+            )
 
             if spec.mode == "local":
                 manifest["mode"] = "local"
@@ -1402,6 +1618,12 @@ def verify_prepared_run_for_submit(
             "Plan changed, approve again (config.yaml does not match aimip-manifest.json config_sha256).",
             field="digest",
         )
+    _verify_prepared_source_tree_matches_plan(
+        trusted_dir,
+        manifest_doc,
+        rechecked,
+        resolved_data=resolve_data_dir(data_dir, playground_dir=resolved_pg),
+    )
 
     return trusted_dir, saved_digest, spec_for_replan.mode
 
@@ -2611,16 +2833,16 @@ def doctor(
             with open(version_file, encoding="utf-8") as vf:
                 recorded_ver = vf.read().strip()
             if recorded_ver == __version__:
-                _add("image_version", True, f"aimip {__version__} matches {version_file}")
+                _add("image_version", True, f"aimip-claima {__version__} matches {version_file}")
             else:
                 _add(
                     "image_version",
                     False,
-                    f"aimip package version ({__version__}) != prefix VERSION ({recorded_ver})",
+                    f"aimip-claima package version ({__version__}) != prefix VERSION ({recorded_ver})",
                     "Re-run `install/install-container.sh` or `install/install-native.sh` to synchronize the installation.",
                 )
         else:
-            _add("image_version", True, f"aimip {__version__}")
+            _add("image_version", True, f"aimip-claima {__version__}")
     except OSError as exc:
         _add(
             "image_version",
