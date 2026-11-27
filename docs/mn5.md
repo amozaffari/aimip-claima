@@ -124,6 +124,21 @@ on alogin4 (it stages the ERA5 initial state from ARCO-ERA5 in about 2 minutes) 
 - 13 monthly means were written for the atmosphere and the ocean (`atmosphere/`, `ocean/`), so every month was
   finite and in range.
 
+## ArchesWeather and ArchesClimate-SSP (2026-11-27)
+
+Fetched on alogin4 with `aimip fetch -m archesweather` (13 files, 2 GiB downloaded) and
+`aimip fetch -m archesclimate-ssp` (22 files, 33.5 GiB, within the 300 s CPU limit), then prepared there and
+submitted to `acc_debug` one after the other (the QOS takes one job per user):
+
+| Run | Command | Job | Result |
+|---|---|---|---|
+| ArchesWeather, 1 year | `aimip run archesweather --start 1978-09-30T00:00:00 --steps 365 --name mn5-aw-1y --qos acc_debug --time 00:45:00 --submit` | 49451413, 5 min 27 s | 0.65 s per simulated day on an H100 (the plan's A100 basis is 1.1 s); 12 monthly means and `restart.nc`; global-mean 2-m temperature over the first 12 months 287.08 K |
+| ArchesClimate-SSP, 2 years | `aimip run archesclimate-ssp --start 2015-01-01T00:00:00 --steps 24 --name mn5-ac-2y --qos acc_debug --time 00:45:00 --submit` | 49451536, 1 min 53 s | 24 months (2015-03 .. 2017-02, ssp434) in 4.9 s of rollout; atmosphere and ocean outputs; first-year global-mean 2-m temperature 287.20 K |
+
+Both were charged `billing=40` and exited 0. The only warnings in the logs are NumPy 2.5 deprecation notices.
+
 ## Still to check
 
-- ArchesWeather and ArchesClimate-SSP runs; their weights are not fetched yet.
+- The models not tested on MN5 yet: the other fme models, the other DLESyM checkpoints, ArchesWeatherGen,
+  cBottle-3d, Samudra-OM4, MD-1.5, and CAMulator and Spherical DYffusion (these two need `--with-camulator` and
+  `--with-sdyff`).
