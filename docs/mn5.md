@@ -42,6 +42,7 @@ MN5 differs from the clusters `aimip` was written for (Levante, generic Slurm) i
 | 6 | Preset `mn5`: no partition, QOS `acc_ehpc`, no `mem`, one GPU with 20 cores (MN5 asks for 20 cores per GPU), run root and trusted group directories for BSC Earth Sciences (`bsc32`). | `install/presets/mn5.json`, `SiteConfig.preset("mn5")`, `aimip site init --preset mn5` |
 | 7 | `mem` may be empty (or `"none"`, also `--mem none`): then no `#SBATCH --mem` line is written. The `mn5` preset has no `mem`. | `src/aimip/site_config.py`, `src/aimip/runner.py`, `src/aimip/cli.py` |
 | 8 | Tests for all of the above. | `tests/test_mn5.py` |
+| 9 | `aimip fetch` hashes each file once per call. It used to hash most files two or three times (the "already staged?" scan, the download step, the rebuild check, the final check against the lock, `registry.json`); for the models with 24–39 GiB of forcing that went past the login nodes' 300 s CPU limit every time. The memo lives only for one `run_setup` call and is keyed by the file's device, inode, size, mtime and ctime, so a changed file is hashed again. | `src/aimip/setup_data.py` (`sha256_file`, `_sha256_memo_scope`, `run_setup`), `tests/test_mn5.py` |
 
 Not changed:
 
@@ -73,6 +74,9 @@ For another group, edit `run_root` and `trusted_group_parents` in `<prefix>/site
 ## Running
 
 - Download models on `alogin4` before submitting (`aimip fetch -m ace2-era5`); jobs cannot download.
+- Set `HF_HUB_DISABLE_XET=1` before `aimip fetch`. Hugging Face's Xet transfer uses about one CPU second per
+  second, so a download longer than about 5 minutes is stopped by the 300 s CPU limit; plain HTTP uses much less
+  CPU. A stopped fetch (exit code 137) can be rerun: files already downloaded are kept.
 - `aimip run … --qos acc_debug --time 00:30:00` for short tests (one job at a time), the default `acc_ehpc` otherwise.
 - The first job recorded `billing=40` (its 40 CPUs), not a whole node; check your project's accounting rules.
 
@@ -137,8 +141,44 @@ submitted to `acc_debug` one after the other (the QOS takes one job per user):
 
 Both were charged `billing=40` and exited 0. The only warnings in the logs are NumPy 2.5 deprecation notices.
 
+## All other models with downloadable inputs (2026-11-28)
+
+Each was fetched on alogin4 (`HF_HUB_DISABLE_XET=1`), prepared there with
+`aimip run MODEL --start … --steps … --name … --qos acc_debug --submit` and submitted with `aimip submit`, one at a
+time. All 15 jobs exited 0 on one H100 with `billing=40`. "T" is the area-weighted mean of the 2-m (or surface)
+temperature over the monthly means written.
+
+| Model | Start, steps | Job | Time | Speed | T |
+|---|---|---|---|---|---|
+| `ace2-shield` | 1979-01-01, 1460 (1 year) | 49493345 | 2 min 55 s | 11.9 steps/s | 287.41 K |
+| `ace2s-shield-plus` | 1979-01-01, 1460 | 49493843 | 6 min 43 s | 6.9 steps/s | 287.44 K |
+| `ace2-eamv3` | 1994-01-01, 1460 | 49492460 | 3 min 46 s | 11.9 steps/s | 287.94 K (surface) |
+| `hiro-ace` | 1994-01-01, 1460 | 49493121 | 4 min 14 s | 9.9 steps/s | 287.68 K |
+| `ace2s` | 2014-01-01, 1460 | 49492792 | 3 min 30 s | 10.2 steps/s | 287.89 K |
+| `hiro-acev2` | 2014-01-01, 1460 | 49492868 | 3 min 53 s | 7.5 steps/s | 287.83 K |
+| `ace2-som` (1xCO2) | 2032-01-01, 1460 | 49492972 | 2 min 34 s | 11.8 steps/s | 287.60 K |
+| `samudrace-cm4` | 0311-01-01, 73 (1 year) | 49493017 | 3 min 9 s | 153 s inference | 285.64 K (preindustrial) |
+| `samudrace-e3smv3` | 0425-01-03T12, 72 (the maximum) | 49493043 | 3 min 20 s | 165 s inference | 287.73 K (surface) |
+| `dlesym-v0-isccp` | 1979-01-01, 1460 | 49492101 | 2 min 21 s | 36 s rollout | 287.38 K |
+| `dlesym-v1.0` | 1979-01-01, 1460 | 49493061 | 2 min 12 s | 32 s rollout | 288.31 K |
+| `dlesym-v1.1` | 1979-01-01, 1460 | 49493076 | 1 min 12 s | 39 s rollout | 287.68 K |
+| `archesweathergen` | 1978-09-30, 365 | 49493365 | 18 min 10 s | 2.7 s per day (A100 basis 4.6 s) | 287.06 K |
+| `samudra-om4` | 2014-09-30T12, 72 | 49493829 | 1 min 12 s | 6.3 s rollout; 10 ocean months, nothing clipped | — |
+| `cbottle-3d` | 2000-01-01, 31 (January) | 49493888 | 3 min 33 s | 31 daily draws | 285.34 K (January) |
+
+Notes:
+
+- `ace2-shield`, `ace2s-shield-plus` and `hiro-ace` could be fetched only after change 9 above: their fetches were
+  stopped by the CPU limit while checking the files already downloaded.
+- Preparing a run checksums its forcing once on the login node. Forcing sets up to 39 GiB (`hiro-ace`) fit in
+  the 300 s limit.
+- `samudrace-e3smv3` starts at 12 UTC (`0425-01-03T12:00:00`); 00 UTC is refused.
+- The test suite cannot run in one process on a login node any more (the 300 s limit); run it one file at a
+  time. `test_samudra_unet_178_state_dict_keys_and_end_to_end_stage_run_and_summary` alone needs more than 300 s
+  of CPU; all other tests pass on alogin4.
+
 ## Still to check
 
-- The models not tested on MN5 yet: the other fme models, the other DLESyM checkpoints, ArchesWeatherGen,
-  cBottle-3d, Samudra-OM4, MD-1.5, and CAMulator and Spherical DYffusion (these two need `--with-camulator` and
-  `--with-sdyff`).
+- `md-1.5`: fetched, but no initial state is published upstream; a run needs `--ic` with a monthly-mean ERA5
+  file (1.5° or 0.25°, all 37 channels).
+- `camulator` and `spherical-dyffusion`: each needs its own environment (`--with-camulator`, `--with-sdyff`).
