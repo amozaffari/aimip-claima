@@ -45,7 +45,7 @@ from .builders import (
     extract_zip_member,
 )
 from .errors import ConfigError, ValidationError
-from .lora import sha256_file
+from .lora import sha256_file as _sha256_file_uncached
 from .registry import (
     DATA_PLACEHOLDER,
     SAMUDRACE_CM4_IC_SLUGS,
@@ -2500,7 +2500,59 @@ def _exclusive_fetch_lock(
             os.close(fd)
 
 
-def run_setup(
+# One `aimip fetch` / `aimip setup` checks most files more than once (the "already staged?" scan,
+# Step 1, the rebuild check of Step 2, the final check of Step 3, registry.json). Login nodes that
+# stop a process after a few minutes of CPU (MareNostrum 5: 300 s) cannot hash 40 GiB of forcing
+# two or three times, so within one `run_setup` call each file is hashed once. The memo key is the
+# file's device, inode, size, mtime and ctime: any change to the file (ctime cannot be set by users)
+# gives a new key and a new hash, and a file that changes while it is hashed is not memoized.
+_SHA256_MEMO: dict[tuple[int, int, int, int, int], str] | None = None
+
+
+def _stat_key(path: str) -> tuple[int, int, int, int, int]:
+    st = os.stat(path)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def sha256_file(path: str) -> str:
+    """SHA-256 of *path*; memoized per file version while a `run_setup` call is running."""
+    memo = _SHA256_MEMO
+    if memo is None:
+        return _sha256_file_uncached(path)
+    key = _stat_key(path)
+    cached = memo.get(key)
+    if cached is not None:
+        return cached
+    digest = _sha256_file_uncached(path)
+    if _stat_key(path) == key:
+        memo[key] = digest
+    return digest
+
+
+@contextlib.contextmanager
+def _sha256_memo_scope() -> Iterator[None]:
+    """Memoize `sha256_file` for the duration of the block (nested scopes share the outer memo)."""
+    global _SHA256_MEMO
+    if _SHA256_MEMO is not None:
+        yield
+        return
+    _SHA256_MEMO = {}
+    try:
+        yield
+    finally:
+        _SHA256_MEMO = None
+
+
+def run_setup(**kwargs: Any) -> dict[str, Any]:
+    """Execute `aimip setup` across download, deterministic derivation, and lock verification.
+
+    Each file is hashed at most once per call (see `_SHA256_MEMO`); arguments as `_run_setup_impl`.
+    """
+    with _sha256_memo_scope():
+        return _run_setup_impl(**kwargs)
+
+
+def _run_setup_impl(
     *,
     models: str | Sequence[str] = "all",
     dest_dir: str | None = None,

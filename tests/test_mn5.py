@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from aimip import submit
+from aimip import setup_data, submit
 from aimip.errors import ConfigError, ValidationError
 from aimip.runner import SlurmOptions, render_sbatch_script
 from aimip.services import core
@@ -273,3 +273,66 @@ def test_listed_parent_still_refused_if_not_root_owned(mn5_tree: dict[str, Any])
 
 def test_trusted_group_parents_empty_without_site_config() -> None:
     assert submit.trusted_group_parents() == frozenset()
+
+
+# ---- aimip fetch: hash each file once per call (login nodes stop a process after 300 s of CPU)
+
+
+def _count_hashes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+    real = setup_data._sha256_file_uncached
+
+    def counting(path: str) -> str:
+        calls.append(path)
+        return real(path)
+
+    monkeypatch.setattr(setup_data, "_sha256_file_uncached", counting)
+    return calls
+
+
+def test_sha256_hashed_once_per_setup_call(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _count_hashes(monkeypatch)
+    f = tmp_path / "forcing.nc"
+    f.write_bytes(b"a" * 1000)
+    with setup_data._sha256_memo_scope():
+        first = setup_data.sha256_file(str(f))
+        assert setup_data.sha256_file(str(f)) == first
+        with setup_data._sha256_memo_scope():  # nested scope shares the memo
+            assert setup_data.sha256_file(str(f)) == first
+    assert len(calls) == 1
+    assert setup_data._SHA256_MEMO is None
+
+
+def test_sha256_memo_rehashes_a_changed_file(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _count_hashes(monkeypatch)
+    f = tmp_path / "forcing.nc"
+    f.write_bytes(b"a" * 1000)
+    with setup_data._sha256_memo_scope():
+        first = setup_data.sha256_file(str(f))
+        f.write_bytes(b"b" * 1000)  # same size: mtime/ctime change gives a new key
+        os.utime(f, ns=(1, 1))  # even with mtime set back, ctime still changes
+        second = setup_data.sha256_file(str(f))
+    assert first != second
+    assert len(calls) == 2
+
+
+def test_sha256_not_memoized_outside_setup(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = _count_hashes(monkeypatch)
+    f = tmp_path / "forcing.nc"
+    f.write_bytes(b"a" * 10)
+    setup_data.sha256_file(str(f))
+    setup_data.sha256_file(str(f))
+    assert len(calls) == 2
+
+
+def test_run_setup_opens_and_closes_the_memo(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[Any] = []
+
+    def fake_impl(**kwargs: Any) -> dict[str, Any]:
+        seen.append((setup_data._SHA256_MEMO, kwargs))
+        return {"ok": True}
+
+    monkeypatch.setattr(setup_data, "_run_setup_impl", fake_impl)
+    assert setup_data.run_setup(models="ace2-era5") == {"ok": True}
+    assert seen == [({}, {"models": "ace2-era5"})]
+    assert setup_data._SHA256_MEMO is None
