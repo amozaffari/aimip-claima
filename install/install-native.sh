@@ -300,6 +300,8 @@ ensure_world_readable "$PREFIX/venv" "$PREFIX/overlay-fme-2026.10.0"
 
 # ---- optional isolated CAMulator venv (torch 2.4.1 + torch_harmonics 0.7.2 + numpy 1.26.4; exact == version pins in
 #      constraints-camulator.txt without --require-hashes, configurable AIMIP_CAMULATOR_TORCH_INDEX, matching venv/venv-emu)
+#      torch_harmonics 0.7.2 is built with CUDA_VISIBLE_DEVICES= (CPU helpers only, as in the container build): on a
+#      login node with GPUs it would otherwise compile its CUDA kernels with the system CUDA, which must match torch's 12.1.
 if [ "$WITH_CAMULATOR" = 1 ]; then
   CAM_LOG=$PREFIX/build/install-native-camulator-$VERSION.log
   echo "install-native: creating $PREFIX/venv-camulator (torch 2.4.1, torch_harmonics 0.7.2, numpy 1.26.4; log $CAM_LOG)"
@@ -315,7 +317,7 @@ if [ "$WITH_CAMULATOR" = 1 ]; then
       xarray netCDF4 h5netcdf h5py cftime scipy pandas pyyaml einops timm tqdm zarr numcodecs \
       scikit-learn numba bridgescaler dask distributed matplotlib gcsfs huggingface_hub safetensors \
       segmentation-models-pytorch torch-geometric torchmetrics \
-    && PATH="$PREFIX/venv-camulator/bin:$PATH" "$PREFIX/venv-camulator/bin/pip" install \
+    && CUDA_VISIBLE_DEVICES= PATH="$PREFIX/venv-camulator/bin:$PATH" "$PREFIX/venv-camulator/bin/pip" install \
       -c "$REPO/container/constraints-camulator.txt" --no-build-isolation --no-deps "torch_harmonics==0.7.2" \
     && "$PREFIX/venv-camulator/bin/pip" install --no-build-isolation --no-deps "$REPO" \
     && "$PREFIX/venv-camulator/bin/python" -I -B -c \
@@ -344,7 +346,7 @@ if [ "$WITH_SDYFF" = 1 ]; then
       dacite tensordict tensorly tensorly-torch toolz torchmetrics einops \
       xarray netCDF4 h5netcdf h5py cftime scipy pandas pyyaml "ruamel.yaml" dask zarr numcodecs \
       tqdm matplotlib wandb huggingface_hub rich timm boto3 requests regex \
-    && PATH="$PREFIX/venv-sdyff/bin:$PATH" "$PREFIX/venv-sdyff/bin/pip" install \
+    && CUDA_VISIBLE_DEVICES= PATH="$PREFIX/venv-sdyff/bin:$PATH" "$PREFIX/venv-sdyff/bin/pip" install \
       -c "$REPO/container/constraints-sdyff.txt" --no-build-isolation --no-deps "torch_harmonics==0.7.2" \
     && "$PREFIX/venv-sdyff/bin/pip" install --no-build-isolation --no-deps \
       "nvidia-modulus @ https://github.com/ai2cm/modulus/archive/94f62e1ce2083640829ec12d80b00619c40a47f8.tar.gz#sha256=8785a70f2609746beaa5a3ff166b1a99393a9a969afef44c77fe1270ac5af246" \
