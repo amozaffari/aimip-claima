@@ -177,6 +177,31 @@ Notes:
   time. `test_samudra_unet_178_state_dict_keys_and_end_to_end_stage_run_and_summary` alone needs more than 300 s
   of CPU; all other tests pass on alogin4.
 
+## Inference scaling: ACE2-ERA5 and ArchesWeatherGen (2026-12-02)
+
+Strong and weak scaling on 1–8 ACC nodes (1–32 H100), with GPU utilisation and energy. Scripts, results and
+a one-page report are in [`bench/mn5-scaling/`](../bench/mn5-scaling/README.md)
+([report PDF](../bench/mn5-scaling/report/scaling-report.pdf)).
+
+- One process per GPU (`srun`); each runs its share of independent runs one after another. One ACE2-ERA5 run
+  is 1460 steps (1 simulated year), one ArchesWeatherGen run is 30 days. Strong scaling: 32 runs on 4–32 GPUs.
+  Weak scaling: 2 runs per GPU on 1–32 GPUs. 20 jobs on `acc_debug`, all 508 runs succeeded.
+
+| | ACE2-ERA5 | ArchesWeatherGen |
+|---|---|---|
+| Weak-scaling efficiency, 1 → 32 GPUs | 95–101 % | 91–97 % |
+| Simulated years per day at 32 GPUs | 13,699 | 1,532 |
+| Strong scaling, 4 → 32 GPUs | 22.0× of 32 (69 %) | 17.2× of 32 (54 %) |
+| GPU utilisation while computing | 90–96 % | 99 % |
+| Model computation per run | about 93 s at every scale | about 83 s at every scale |
+| GPU board energy per simulated year | 0.014 kWh | 0.16 kWh |
+
+- The strong-scaling loss is start-up: every run re-checksums its inputs (19 GB of forcing for ACE2-ERA5), and
+  the first run on a node reads them cold from GPFS (ACE2-ERA5 216 s per run against 165 s later; ArchesWeatherGen
+  165 s against 101 s). Checking the inputs once per node or job would remove most of it.
+- Slurm energy accounting reports 0 on ACC nodes; energy is integrated `nvidia-smi` board power.
+- The ACE2-ERA5 weak-scaling point at 4 GPUs (121 %) ran on a node whose page cache already held the inputs.
+
 ## Still to check
 
 - `md-1.5`: fetched, but no initial state is published upstream; a run needs `--ic` with a monthly-mean ERA5
