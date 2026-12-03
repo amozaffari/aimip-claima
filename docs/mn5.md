@@ -202,8 +202,46 @@ a one-page report are in [`bench/mn5-scaling/`](../bench/mn5-scaling/README.md)
 - Slurm energy accounting reports 0 on ACC nodes; energy is integrated `nvidia-smi` board power.
 - The ACE2-ERA5 weak-scaling point at 4 GPUs (121 %) ran on a node whose page cache already held the inputs.
 
-## Still to check
+## md-1.5 initial state and first run (2026-12-03)
 
-- `md-1.5`: fetched, but no initial state is published upstream; a run needs `--ic` with a monthly-mean ERA5
-  file (1.5° or 0.25°, all 37 channels).
-- `camulator` and `spherical-dyffusion`: each needs its own environment (`--with-camulator`, `--with-sdyff`).
+Upstream publishes no initial state, so one was built for the authors' AIMIP start (1978-10-01) with
+[`tools/md15-ic/build_md15_ic.py`](../tools/md15-ic/build_md15_ic.py) and staged as
+`$AIMIP_DATA/inputs/md-1.5/ic/ic_1978-10-01.nc` (4.3 MB), where `aimip run md-1.5 --start 1978-10-01T00:00:00`
+finds it without `--ic`.
+
+- The October 1978 ERA5 monthly mean, like the authors' `era5-flat-1p5x1p5.nc`. 35 of the 37 channels come from the
+  public WeatherBench2 store `1959-2023_01_10-6h-240x121_equiangular_with_poles_conservative.zarr` (6-hourly ERA5,
+  already conservatively regridded to the model's 1.5° grid), averaged over the 124 times of the month;
+  precipitation is the mean of the 6-hour totals converted to kg m⁻² s⁻¹.
+- Skin temperature is not in that store and its 2 m dewpoint is all missing, so those two come from esarchive
+  ERA5 at 0.25° (`daily_mean/ts_f1h-r1440x721cds/ts_197810.nc`, `monthly_mean/tdps_f1h-r1440x721cds/tdps_197810.nc`,
+  copied with dtcp) and are regridded conservatively in the script.
+- esarchive alone cannot build 1978–79 starts: specific humidity at 250 hPa starts there in 1981.
+- The build runs on alogin4 (it reads WeatherBench2 over the internet) in about 30 s and 13 s of CPU.
+- Through the model's own loader every channel standardises to mean 0.0 ± 0.15 and spread 0.9–1.0, except
+  stratospheric humidity (q100 +0.7, q50 +0.45 against the 1979–2014 statistics).
+- Test run `mn5-md15-1y` (12 months, job 49648407, `acc_debug`): 59 s job, 2.4 s rollout. Global-mean 2 m
+  temperature 287.1 K in October, 284.6 K in January, 288.7 K in July; precipitation about 2.8 mm/day. The
+  authors ask for at least 10 years of spin-up before reading climate from it.
+
+## CAMulator and Spherical DYffusion (2026-12-03)
+
+Installed on alogin4 by rerunning the installer on the existing prefix with `--with-camulator --with-sdyff`
+(without `--with-emu`: `venv-emu` stays and the launcher still finds it). Every model has now run on MN5.
+
+- The first attempt failed building `torch_harmonics` 0.7.2: alogin4 has H100s, so its build script compiles the
+  CUDA kernels, with `/usr/local/cuda` = 13.2 against torch 2.4.1+cu121 ("detected CUDA version (13.2) mismatches").
+  The installer now builds it with `CUDA_VISIBLE_DEVICES=` (CPU helpers only), as the container build does.
+- A real install removes `bin/aimip` at its start and writes it back only when every check passes: while it runs,
+  and after a failed install, `aimip` (and any job that calls it) is unavailable. Do not reinstall while jobs
+  are about to start.
+- Import checks passed (`AIMIP_CAMULATOR_OK 2.4.1+cu121 0.7.2 1.26.4`, `AIMIP_SDYFF_OK 2.4.1+cu121 0.7.2 2.4.0`),
+  455 tests passed in one process in 183 s.
+- Fetched on alogin4 with `HF_HUB_DISABLE_XET=1`: `camulator` 5.9 GiB (11 files), `spherical-dyffusion`
+  25.3 GiB (15 files), both verified.
+
+| Model | Start, steps | Job | Job time | Speed | Global mean |
+|---|---|---|---|---|---|
+| `camulator` | 1980-01-01, 1460 (1 year) | 49650031 | 5 min 49 s | 301 s inference | 2 m temperature 286.0 K (Jan) … 289.2 K (Jul); precipitation 2.9 mm/day |
+| `spherical-dyffusion` | 2021-01-01, 124 (1 cycle month) | 49650157 | 3 min 53 s | 140 s inference | lowest-layer air temperature 283.1 K (January) |
+| `md-1.5` | 1978-10-01, 12 (months) | 49648407 | 59 s | 2.4 s rollout | see the md-1.5 section above |
