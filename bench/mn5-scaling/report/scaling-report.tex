@@ -22,53 +22,55 @@
 
 \vspace{2pt}
 \textbf{Set-up.}
-MN5 ACC nodes (4$\times$NVIDIA H100 64\,GB, 2$\times$Intel Xeon Platinum 8460Y+, 512\,GB), 1--8 nodes (1--32 GPUs).
+MN5 ACC nodes (4$\times$NVIDIA H100 64\,GB, 2$\times$Intel Xeon Platinum 8460Y+, 512\,GB), 1--32 nodes (1--128 GPUs).
 Two emulators run through the aimip-claima command-line tool:
 \textbf{ACE2-ERA5} (deterministic, 6-hourly; one run = 1460 steps = 1 simulated year) and
 \textbf{ArchesWeatherGen} (generative, daily; one run = 30 steps = 30 simulated days).
 One process per GPU, launched with \texttt{srun}; each process runs its share of independent runs one after another.
 The parallelism is therefore over independent simulations (ensemble members, start dates, years), the way AIMIP experiments are produced;
 a single simulation is not split across GPUs.
-\emph{Strong scaling}: a fixed set of 32 runs on 4--32 GPUs. \emph{Weak scaling}: 2 runs per GPU on 1--32 GPUs.
+\emph{Strong scaling}: a fixed set of 32 runs on 1--32 GPUs. \emph{Weak scaling}: 2 runs per GPU on 1--128 GPUs.
 Times are the wall time of the whole \texttt{srun} step, including model loading, input checks and output writing.
 GPU utilisation, memory and board power were sampled once per second with \texttt{nvidia-smi}; energy is GPU board energy only
-(Slurm energy accounting is not available on MN5 ACC). All 20 jobs and all 508 runs completed successfully.
+(Slurm energy accounting is not available on MN5 ACC). All 28 jobs and all 1\,404 runs completed successfully.
 
 \vspace{2pt}
 \begin{center}\footnotesize\setlength{\tabcolsep}{4.5pt}
 \begin{tabular}{@{}lrrrrrrr@{}}
 \toprule
- & \multicolumn{2}{c}{Strong scaling (4$\to$32 GPUs)} & \multicolumn{2}{c}{Weak scaling (1$\to$32 GPUs)} & GPU busy while & GPU memory & GPU energy per \\
+ & \multicolumn{2}{c}{Strong scaling (1$\to$32 GPUs)} & \multicolumn{2}{c}{Weak scaling (1$\to$128 GPUs)} & GPU busy while & GPU memory & GPU energy per \\
 \cmidrule(lr){2-3}\cmidrule(lr){4-5}
-Model & speed-up & efficiency & efficiency & SYPD at 32 GPUs & computing & per run & simulated year \\
+Model & speed-up & efficiency & efficiency & SYPD at 128 GPUs & computing & per run & simulated year \\
 \midrule
-ACE2-ERA5        & 22.0$\times$ / 32 & 69\,\% & 95--101\,\% & 13\,699 & 90--96\,\% & 6.2\,GiB & 0.014\,kWh \\
-ArchesWeatherGen & 17.2$\times$ / 32 & 54\,\% & 91--97\,\% & 1\,532   & 99\,\%      & 5.4\,GiB & 0.16\,kWh \\
+ACE2-ERA5        & 21.7$\times$ / 32 & 68\,\% & 86--101\,\% & 54\,136 & 90--96\,\% & 6.2\,GiB & 0.014\,kWh \\
+ArchesWeatherGen & 16.8$\times$ / 32 & 53\,\% & 81--97\,\% & 5\,255   & 99\,\%      & 5.4\,GiB & 0.16\,kWh \\
 \bottomrule
 \end{tabular}\\[1pt]
-SYPD: simulated years per wall-clock day, whole job. Speed-up relative to 4 GPUs (1 node), scaled by 4; ideal at 32 GPUs = 32.
+SYPD: simulated years per wall-clock day, whole job. Speed-up relative to 1 GPU; ideal at 32 GPUs = 32. Weak-scaling efficiency at 128 GPUs: 98\,\% and 81\,\%.
 \end{center}
 
 \vspace{-4pt}
 \begin{figure}[h!]
 \centering
 \includegraphics[width=\linewidth]{fig5_report_summary.png}
-\caption{\textbf{a, b}: strong scaling, a fixed workload of 32 runs on 1--8 nodes, relative to 4 GPUs.
-\textbf{d, e}: weak scaling, 2 runs per GPU (dashed in e: ideal). The ACE2-ERA5 point at 4 GPUs in d (121\,\%) ran on a node whose file cache already held the model's input files.
+\caption{\textbf{a, b}: strong scaling, a fixed workload of 32 runs on 1--32 GPUs, relative to 1 GPU.
+\textbf{d, e}: weak scaling, 2 runs per GPU on 1--128 GPUs (32 nodes; dashed in e: ideal). The ACE2-ERA5 point at 4 GPUs in d (121\,\%) ran on a node whose file cache already held the model's input files.
 \textbf{c}: GPU utilisation while the model computes. \textbf{f}: GPU board energy per simulated year. Panels c and f use the weak-scaling jobs.}
 \end{figure}
 
 \vspace{-8pt}
 \textbf{Findings.}
 \begin{itemize}
-\item \textbf{Near-ideal weak scaling.} Adding GPUs adds throughput almost one-for-one: ACE2-ERA5 goes from 430 to 13\,699 SYPD
-      on 1 to 32 GPUs, ArchesWeatherGen from 51 to 1\,532 SYPD. The model computation per run is the same at every scale
+\item \textbf{Near-ideal weak scaling.} Adding GPUs adds throughput almost one-for-one: ACE2-ERA5 goes from 430 to 54\,136 SYPD
+      on 1 to 128 GPUs (32 nodes), ArchesWeatherGen from 51 to 5\,255 SYPD. The model computation per run is the same at every scale
       (ACE2-ERA5 about 93\,s, ArchesWeatherGen about 83\,s), so runs on different GPUs and nodes do not slow each other down.
+      The lower points (ACE2-ERA5 86\,\% at 64 GPUs, ArchesWeatherGen 81\,\% at 128) come from longer start-up
+      while up to 256 runs read their inputs from the parallel file system at the same time.
 \item \textbf{The GPUs are used efficiently.} While the model computes, the GPU is 90--96\,\% busy for ACE2-ERA5 and 99\,\% for ArchesWeatherGen,
       and the GPU energy per simulated year does not grow with scale.
 \item \textbf{Strong-scaling loss comes from start-up, not from the model.} Each run starts by loading the model and checking its input files
       (19\,GB of forcing data for ACE2-ERA5). The first run on a node reads them from the parallel file system
-      (ACE2-ERA5: 216\,s per run, against 165\,s for later runs; ArchesWeatherGen: 165\,s against 101\,s).
+      (ACE2-ERA5: 217\,s per run, against 166\,s for later runs; ArchesWeatherGen: 176\,s against 99\,s).
       With a fixed 32 runs, each GPU does fewer runs as GPUs are added, so this one-off cost weighs more; at 32 GPUs every GPU does a single run.
       Longer runs per GPU (the normal case for multi-decade AIMIP experiments) bring strong scaling towards the weak-scaling efficiency.
       Checking the input files once per node instead of once per run would remove most of the remaining loss.
