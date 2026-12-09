@@ -25,6 +25,7 @@ TOP_LEVEL_COMMANDS: tuple[str, ...] = (
     "lora",
     "setup",
     "fetch",
+    "bundle",
     "site",
     "chat",
     "mcp",
@@ -57,6 +58,7 @@ PLAN_FLAGS: tuple[str, ...] = (
     "--playground",
     "--data",
     "--partition",
+    "--qos",
     "--account",
     "--gres",
     "--cpus-per-task",
@@ -106,11 +108,11 @@ _aimip_completions() {{
             return 0
             ;;
         --task)
-            COMPREPLY=( $(compgen -W "amip slab-ocean coupled scenario" -- "${{cur}}") )
+            COMPREPLY=( $(compgen -W "amip slab-ocean coupled scenario ocean" -- "${{cur}}") )
             return 0
             ;;
         --family)
-            COMPREPLY=( $(compgen -W "fme e2s-dlesym arches emu" -- "${{cur}}") )
+            COMPREPLY=( $(compgen -W "fme e2s-dlesym arches samudra md camulator cbottle sdyff emu" -- "${{cur}}") )
             return 0
             ;;
         --status)
@@ -192,6 +194,10 @@ _aimip_completions() {{
             COMPREPLY=( $(compgen -W "-m --model --dest --lock --playground --accept-derived --json" -- "${{cur}}") )
             return 0
             ;;
+        bundle)
+            COMPREPLY=( $(compgen -W "-m --models --out --source --json" -- "${{cur}}") )
+            return 0
+            ;;
         mcp)
             COMPREPLY=( $(compgen -W "--state-dir --help" -- "${{cur}}") )
             return 0
@@ -259,11 +265,11 @@ _aimip() {{
             return
             ;;
         --task)
-            compadd amip slab-ocean coupled scenario
+            compadd amip slab-ocean coupled scenario ocean
             return
             ;;
         --family)
-            compadd fme e2s-dlesym arches emu
+            compadd fme e2s-dlesym arches samudra md camulator cbottle sdyff emu
             return
             ;;
         --status)
@@ -331,6 +337,9 @@ _aimip() {{
             ;;
         fetch)
             compadd -- -m --model --dest --lock --playground --accept-derived --json
+            ;;
+        bundle)
+            compadd -- -m --models --out --source --json
             ;;
         mcp)
             compadd -- --state-dir --help

@@ -1,4 +1,4 @@
-"""Command-line interface for AIMIP (`python -m aimip`)."""
+"""Command-line interface for aimip-claima (`aimip` / `python -m aimip`)."""
 
 from __future__ import annotations
 
@@ -82,6 +82,14 @@ def _add_slurm_args(parser: argparse.ArgumentParser) -> None:
         help="SLURM partition override (defaults to site.json sbatch.partition).",
     )
     slurm_grp.add_argument(
+        "--qos",
+        default=None,
+        help=(
+            "SLURM QOS override (defaults to site.json sbatch.qos; 'none' omits --qos). On MN5 the QOS places the "
+            "job: acc_ehpc (up to 3 days) or acc_debug (up to 2 h, one job at a time)."
+        ),
+    )
+    slurm_grp.add_argument(
         "--account",
         default=None,
         help="SLURM account override (defaults to site.json sbatch.account; '' or 'none' omits --account).",
@@ -100,7 +108,8 @@ def _add_slurm_args(parser: argparse.ArgumentParser) -> None:
     slurm_grp.add_argument(
         "--mem",
         default=None,
-        help="SLURM memory allocation override (defaults to site.json sbatch.mem).",
+        help="SLURM memory allocation override (defaults to site.json sbatch.mem); 'none' writes no --mem line "
+        "(MN5 refuses --mem and gives memory per core).",
     )
     slurm_grp.add_argument(
         "--time",
@@ -153,7 +162,8 @@ def _add_plan_and_run_spec_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--ic",
         default=None,
-        help="Custom/spun IC netCDF, <prev>/restart.nc, or <prev-run-dir> for coupled runs.",
+        help="Custom/spun IC netCDF, <prev>/restart.nc, or <prev-run-dir> for coupled runs and ArchesWeather "
+        "continuations.",
     )
     parser.add_argument(
         "--ocean-ic",
@@ -195,6 +205,15 @@ def _add_plan_and_run_spec_args(parser: argparse.ArgumentParser) -> None:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Enable/disable step-by-step autoregressive_predictions.nc output (default: --no-prediction).",
+    )
+    parser.add_argument(
+        "--output",
+        action="append",
+        default=None,
+        metavar="FREQ[:VARS][@START..END]",
+        help="Add an output file (repeatable): FREQ is step, <N>h, daily, <N>d or monthly; VARS a comma-separated "
+        "list of variables (default: all); @START..END a period (e.g. daily:TMP2m,PRATEsfc, "
+        "step:TMP2m@1979-01-01..1979-02-01). ACE models only for now.",
     )
 
 
@@ -250,9 +269,11 @@ def _spec_from_cli_args(args: argparse.Namespace) -> Any:
         "out": args.out,
         "monthly": args.monthly,
         "prediction": args.prediction,
+        "outputs": tuple(args.output) if args.output else None,
         "mode": cli_mode,
         "resources": {
             "partition": args.partition,
+            "qos": args.qos,
             "account": args.account,
             "gres": args.gres,
             "cpus_per_task": args.cpus_per_task,
@@ -283,15 +304,24 @@ def _cmd_models(args: argparse.Namespace) -> int:
     rows: list[list[str]] = []
     for item in entries:
         fam = item["family"]
-        runtime = {"e2s-dlesym": "e2s 0.19", "arches": "arches"}.get(
+        runtime = {
+            "e2s-dlesym": "e2s 0.19",
+            "arches": "arches",
+            "geoarches": "geoarches",
+            "samudra": "samudra",
+            "md": "md v0.9",
+            "camulator": "credit",
+            "cbottle": "e2s 0.19",
+            "sdyff": "sdyff",
+        }.get(
             fam, item["fme_version"]
         )
-        dt = "1mo" if fam == "arches" else f"{item['timestep_hours']}h"
+        dt = "1mo" if fam in ("arches", "md") else ("gen" if fam == "cbottle" else f"{item['timestep_hours']}h")
         base_kind = "stochastic" if item["stochastic"] else "deterministic"
         kind = (
             f"coupled/{base_kind}"
             if (item["is_coupled"] or fam == "e2s-dlesym")
-            else base_kind
+            else (f"ocean/{base_kind}" if fam == "samudra" else base_kind)
         )
         sets_str = ", ".join(
             f"{fs['name']}[{fs['window'][0][:10]}..{fs['window'][1][:10]}]"
@@ -300,8 +330,20 @@ def _cmd_models(args: argparse.Namespace) -> int:
         ic_ts = item["available_ic_timestamps"]
         if fam == "e2s-dlesym":
             ic_summary = "ERA5 at --start (ARCO-ERA5)"
+        elif fam == "samudra":
+            ic_summary = "OM4 window at --start (OSN)"
         elif fam == "arches":
             ic_summary = "2015 scenario state"
+        elif fam == "geoarches":
+            ic_summary = "ERA5 daily mean 1978-09-30"
+        elif fam == "md" and not ic_ts:
+            ic_summary = "--ic <era5_monthly.nc> (none published)"
+        elif fam == "camulator":
+            ic_summary = "69 published starts (1980..2014)"
+        elif fam == "cbottle":
+            ic_summary = "none (conditional draws)"
+        elif fam == "sdyff":
+            ic_summary = "FV3GFS 2021 cycle"
         elif not ic_ts:
             ic_summary = f"unstaged ({len(item['ic_files'])} file)"
         elif len(ic_ts) <= 2:
@@ -344,7 +386,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
     )
     if args.json:
         return _emit_json_ok(card)
-    print(render_show_card(card, include_examples=args.examples))
+    print(render_show_card(card, include_examples=args.examples, all_variables=args.variables))
     return 0
 
 
@@ -397,6 +439,7 @@ def _build_slurm_and_site(args: argparse.Namespace) -> tuple[Any, Any]:
     slurm_opts = SlurmOptions.from_site(
         site_cfg,
         partition=args.partition,
+        qos=args.qos,
         account=args.account,
         gres=args.gres,
         cpus_per_task=args.cpus_per_task,
@@ -1159,6 +1202,23 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_bundle(args: argparse.Namespace) -> int:
+    from .bundle import make_bundle
+    from .site_config import load_site_config
+
+    site = load_site_config(None)
+    manifest = make_bundle(
+        str(args.models).split(","),
+        args.out,
+        source=args.source,
+        runtime=getattr(site, "runtime", None),
+        progress=(lambda msg: print(msg, file=sys.stderr)) if args.json else print,
+    )
+    if args.json:
+        return _emit_json_ok(manifest)
+    return 0
+
+
 def _cmd_fetch(args: argparse.Namespace) -> int:
     from .setup_data import fetch_model
 
@@ -1206,6 +1266,8 @@ def _cmd_site_init(args: argparse.Namespace) -> int:
         max_time=args.max_time,
         run_root=args.run_root,
         overwrite=args.overwrite,
+        qos=args.qos,
+        trusted_group_parents=args.trusted_group_parents,
     )
     payload = {"path": target_path, "site": cfg.to_dict()}
     if args.json:
@@ -1217,8 +1279,10 @@ def _cmd_site_init(args: argparse.Namespace) -> int:
     )
     if cfg.scheduler == "slurm":
         print(
-            f"SLURM defaults: partition={cfg.partition} account={cfg.account or '<none>'} "
-            f"gres={cfg.gres or '<none>'} cpus={cfg.cpus_per_task} mem={cfg.mem} max_time={cfg.max_time}"
+            f"SLURM defaults: partition={cfg.partition or '<none>'}"
+            + (f" qos={cfg.qos}" if cfg.qos else "")
+            + f" account={cfg.account or '<none>'} "
+            f"gres={cfg.gres or '<none>'} cpus={cfg.cpus_per_task} mem={cfg.mem or '<none>'} max_time={cfg.max_time}"
         )
     print(f"Run root:       {cfg.run_root}")
     return 0
@@ -1242,8 +1306,10 @@ def _cmd_site_show(args: argparse.Namespace) -> int:
     print(f"Runtime:        {cfg.runtime}")
     if cfg.scheduler == "slurm":
         print(
-            f"SLURM defaults: partition={cfg.partition} account={cfg.account or '<none>'} "
-            f"gres={cfg.gres or '<none>'} cpus={cfg.cpus_per_task} mem={cfg.mem} max_time={cfg.max_time}"
+            f"SLURM defaults: partition={cfg.partition or '<none>'}"
+            + (f" qos={cfg.qos}" if cfg.qos else "")
+            + f" account={cfg.account or '<none>'} "
+            f"gres={cfg.gres or '<none>'} cpus={cfg.cpus_per_task} mem={cfg.mem or '<none>'} max_time={cfg.max_time}"
         )
     print(f"Run root:       {cfg.run_root}")
     return 0
@@ -1253,7 +1319,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Build top-level `aimip` argument parser."""
     parser = _AimipArgumentParser(
         prog="aimip",
-        description="AIMIP CLI for ACE/SamudrACE (`fme`), DLESyM, and ArchesClimate-SSP climate emulators.",
+        description="aimip-claima CLI (command: aimip) for ACE/SamudrACE (`fme`), DLESyM, Arches, and companion climate emulators.",
         epilog=(
             "Submission and interactive commands:\n"
             "  submit <run-dir>    Validate and submit <run-dir>/job.sbatch (Slurm or local background).\n"
@@ -1266,7 +1332,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--version",
         action="version",
-        version=f"aimip {__version__}",
+        version=f"aimip-claima {__version__}",
     )
 
     subparsers = parser.add_subparsers(
@@ -1280,8 +1346,8 @@ def build_parser() -> argparse.ArgumentParser:
         "models",
         help="List registered climate emulator models with optional task, family, and status filters.",
     )
-    p_models.add_argument("--task", default=None, help="Filter by task (amip, slab-ocean, coupled, scenario).")
-    p_models.add_argument("--family", default=None, help="Filter by family (fme, e2s-dlesym, arches, emu).")
+    p_models.add_argument("--task", default=None, help="Filter by task (amip, slab-ocean, coupled, scenario, ocean, generator).")
+    p_models.add_argument("--family", default=None, help="Filter by family (fme, e2s-dlesym, arches, geoarches, samudra, md, camulator, cbottle, sdyff, emu).")
     p_models.add_argument("--status", default=None, help="Filter by tier (certified, runs, experimental).")
     p_models.add_argument("--installed", action="store_true", help="Show only models whose files are staged locally.")
     p_models.add_argument(
@@ -1300,6 +1366,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_show.add_argument("model", help="Model name in registry.")
     p_show.add_argument("--examples", action="store_true", help="Print ready-to-copy CLI examples.")
+    p_show.add_argument("--variables", action="store_true", help="List all the variables the model writes.")
     p_show.add_argument("--json", action="store_true", help="Emit JSON output.")
     _add_registry_args(p_show)
 
@@ -1446,7 +1513,7 @@ def build_parser() -> argparse.ArgumentParser:
     # 4. `aimip run`
     p_run = subparsers.add_parser(
         "run",
-        help="Prepare (or locally execute) an AIMIP model run.",
+        help="Prepare (or locally execute) an aimip-claima model run.",
     )
     _add_plan_and_run_spec_args(p_run)
     p_run.add_argument(
@@ -1729,6 +1796,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     # 9b. `aimip fetch -m <model>`
+    p_bundle = subparsers.add_parser(
+        "bundle",
+        help="Copy the image, the files of chosen models and the source into one directory, for a cluster without "
+        "internet (container installations).",
+    )
+    p_bundle.add_argument("-m", "--models", required=True, help="Comma-separated model names.")
+    p_bundle.add_argument("--out", required=True, help="New directory for the bundle (absolute path).")
+    p_bundle.add_argument("--source", default=None,
+                          help="aimip-claima source tree of this version (default: the copy inside the image).")
+    p_bundle.add_argument("--json", action="store_true", help="Emit JSON output.")
+
     p_fetch = subparsers.add_parser(
         "fetch",
         help="Download, build (if derived), and lock-verify only the requested model(s) into $AIMIP_DATA.",
@@ -1774,11 +1852,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_site_init = site_sub.add_parser(
         "init",
-        help="Write $AIMIP_HOME/site.json from a preset (levante, generic-slurm, local) and overrides.",
+        help="Write $AIMIP_HOME/site.json from a preset (levante, generic-slurm, mn5, local) and overrides.",
     )
     p_site_init.add_argument(
         "--preset",
-        choices=("levante", "generic-slurm", "local"),
+        choices=("levante", "generic-slurm", "mn5", "local"),
         default="levante",
         help="Site preset (default: levante).",
     )
@@ -1799,7 +1877,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override runtime (container runtime or native).",
     )
-    p_site_init.add_argument("--partition", default=None, help="Override SLURM partition.")
+    p_site_init.add_argument(
+        "--partition", default=None, help="Override SLURM partition ('none' omits it; needs --qos then)."
+    )
+    p_site_init.add_argument(
+        "--qos", default=None, help="SLURM QOS written into every job script (MN5: acc_ehpc or acc_debug)."
+    )
+    p_site_init.add_argument(
+        "--trusted-group-parent",
+        dest="trusted_group_parents",
+        action="append",
+        default=None,
+        help=(
+            "Root-owned group directory (drwxrws---) accepted above run directories, e.g. /gpfs/scratch/bsc32 "
+            "on MN5; repeatable. See docs/mn5.md."
+        ),
+    )
     p_site_init.add_argument(
         "--account", default=None, help="Override SLURM account ('' or 'none' omits --account)."
     )
@@ -1834,7 +1927,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser(
         "ui",
-        help="Start the local AIMIP web UI on 127.0.0.1 with a per-session token.",
+        help="Start the local aimip-claima web UI on 127.0.0.1 with a per-session token.",
     )
 
     return parser
@@ -1873,19 +1966,33 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "ic":
             from .emu_catalog import EMU_MODELS
 
-            if getattr(args, "model", None) in EMU_MODELS:
+            no_ic_emu = {m for m in EMU_MODELS if m != "md-1.5"}
+            if getattr(args, "model", None) in no_ic_emu:
+                if args.model == "archesclimate-ssp":
+                    ic_origin = "the scenario's 2015 state."
+                elif args.model == "samudra-om4":
+                    ic_origin = "the OM4 ocean window at --start (staged from OSN by `aimip run`)."
+                elif args.model == "camulator":
+                    ic_origin = "its 69 published .pth initial-condition tensors (1980-01-01, Jan 1 & Jul 1 of 1981-2014)."
+                elif args.model == "cbottle-3d":
+                    ic_origin = "conditional draws without an initial state (conditioned on date/time and monthly SST)."
+                elif args.model == "spherical-dyffusion":
+                    ic_origin = "its 365-day FV3GFS reference cycle (Zenodo 10791087)."
+                else:
+                    ic_origin = "ERA5 at --start (fetched by `aimip run`)."
                 raise ConfigError(
-                    f"`aimip ic` works with the fme models only; {args.model} starts from "
-                    + (
-                        "the scenario's 2015 state."
-                        if args.model == "archesclimate-ssp"
-                        else "ERA5 at --start (fetched by `aimip run`)."
-                    ),
+                    f"`aimip ic` works with the fme models only (plus md-1.5 NetCDF ICs); {args.model} starts from {ic_origin}",
                     field="model",
                 )
             if args.ic_command == "list":
                 return _cmd_ic_list(args)
             if args.ic_command == "spin":
+                if getattr(args, "model", None) == "md-1.5":
+                    raise ConfigError(
+                        "`aimip ic spin` uses fme's step runner; for md-1.5 run a multi-year rollout with "
+                        "`aimip run md-1.5 ...` and pass `<prev_run>/restart.nc` to `--ic`.",
+                        field="model",
+                    )
                 return _cmd_ic_spin(args, recorded_argv)
         if args.command == "collect":
             return _cmd_collect(args)
@@ -1922,6 +2029,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_completion(args)
         if args.command == "setup":
             return _cmd_setup(args)
+        if args.command == "bundle":
+            return _cmd_bundle(args)
         if args.command == "fetch":
             return _cmd_fetch(args)
         if args.command == "site":

@@ -49,7 +49,7 @@ def test_import_aimip_families_first_in_isolated_subprocess() -> None:
             (
                 f"import sys; sys.path.insert(0, {src_root!r}); "
                 "import aimip.families as fam; "
-                "assert {'fme', 'e2s-dlesym', 'arches'} <= set(fam.INSTALLED_ADAPTERS)"
+                "assert {'fme', 'e2s-dlesym', 'arches', 'samudra', 'md', 'camulator', 'cbottle', 'sdyff'} <= set(fam.INSTALLED_ADAPTERS)"
             ),
         ],
         capture_output=True,
@@ -66,6 +66,7 @@ def test_import_aimip_families_first_in_isolated_subprocess() -> None:
         ("dlesym-v1.0", "1995-01-01", 1460),
         ("dlesym-v1.1", "1995-01-01", 1460),
         ("dlesym-v0-isccp", "1995-01-01", 1460),
+        ("dlesym-aimip", "1978-10-03", 1460),
         ("archesclimate-ssp", "2015-01-01", 12),
     ],
 )
@@ -132,7 +133,7 @@ def test_logs_follow_keeps_printing_after_max_bytes(tmp_path: Path, monkeypatch:
     assert any("ERR-LINE" in chunk for chunk in seen[1:]), seen
 
 
-def test_all_14_canonical_models_plan_through_services_and_check_ic_and_arches_card(
+def test_all_canonical_models_plan_through_services_and_check_ic_and_arches_card(
     tmp_path: Path, allow_tmp_run_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     data_dir = tmp_path / "empty_data"
@@ -180,7 +181,15 @@ def test_all_14_canonical_models_plan_through_services_and_check_ic_and_arches_c
         "dlesym-v1.0": {"start": "1995-01-01", "steps": 4},
         "dlesym-v1.1": {"start": "1995-01-01", "steps": 4, "members": 2},
         "dlesym-v0-isccp": {"start": "1995-01-01", "steps": 4},
+        "dlesym-aimip": {"start": "1978-10-03", "steps": 16},
         "archesclimate-ssp": {"start": "2015-01-01", "length": "1y", "forcing_set": "ssp585"},
+        "archesweather": {"start": "1978-09-30", "steps": 4},
+        "archesweathergen": {"start": "1978-09-30", "length": "30d", "members": 2},
+        "samudra-om4": {"start": "2014-10-10T12:00:00", "steps": 14},
+        "md-1.5": {"start": "1978-10-01T00:00:00", "steps": 12, "members": 2, "seed": 0},
+        "camulator": {"start": "1981-01-01T00:00:00", "length": "1y"},
+        "cbottle-3d": {"start": "1995-01-01T00:00:00", "length": "2m", "seed": 42},
+        "spherical-dyffusion": {"start": "2021-01-01T00:00:00", "steps": 240, "seed": 0},
     }
     assert set(valid_requests) == set(CANONICAL_MODELS)
 
@@ -193,8 +202,39 @@ def test_all_14_canonical_models_plan_through_services_and_check_ic_and_arches_c
             assert "monthly means" in card_txt
             show_txt = services.render_show_card(services.show(mname))
             assert "1mo step" in show_txt and "730h step" not in show_txt
+        elif resolved.family == "geoarches":
+            assert "outputs 1978-10-01 .." in card_txt and "daily steps / monthly means" in card_txt
+            assert "ERA5 daily-mean state of 1978-09-30" in card_txt
+            assert "pressure levels in monthly_levels.nc" in card_txt and "restart.nc" in card_txt
+        elif mname == "md-1.5":
+            assert "outputs 1978-10 .. 1979-09" in card_txt
+            assert "single monthly states" in card_txt and "730h" not in card_txt
+            show_txt = services.render_show_card(services.show(mname))
+            assert "1mo step" in show_txt and "730h step" not in show_txt
         elif resolved.family == "fme":
             assert "initial condition: not checked until the files are fetched" in card_txt
+
+    # ArchesWeatherGen continuation: members come from the restart, and the plan digest binds the restart's bytes.
+    from test_geoarches import write_test_restart
+
+    prev = runs_dir / "aw-seg1"
+    prev.mkdir()
+    write_test_restart(prev / "restart.nc", step=20, members=2)
+    cont = services.plan(RunSpec(model="archesweathergen", name="p-cont", start="1978-10-20", steps=11, ic=str(prev)))
+    card_txt = services.render_plan_card(cont, is_tty=False)
+    assert "outputs 1978-10-21 .. 1978-10-31" in card_txt and "restart of a previous run" in card_txt
+    write_test_restart(prev / "restart.nc", step=20, members=2, month="")
+    again = services.plan(RunSpec(model="archesweathergen", name="p-cont", start="1978-10-20", steps=11, ic=str(prev)))
+    assert again.digest != cont.digest
+    with pytest.raises(ConfigError, match="use --start 1978-10-20T00:00:00"):
+        services.plan(RunSpec(model="archesweathergen", start="1978-10-25", steps=5, ic=str(prev)))
+    # A run writes its files only at the end: the card says when the job cannot finish (site limit 8 h here).
+    fits = services.render_plan_card(services.plan(RunSpec(model="archesweathergen", start="1978-09-30", length="6y")),
+                                     is_tty=False)
+    assert "CAPPED from" in fits and "keeps nothing" in fits and "expected time exceeds" not in fits
+    long = services.render_plan_card(services.plan(RunSpec(model="archesweathergen", start="1978-09-30", length="20y")),
+                                     is_tty=False)
+    assert "keeps nothing; the expected time exceeds the wall time" in long
 
     # Unfetched FME model rejects impossible `--start` date BEFORE downloading anything
     with pytest.raises(ConfigError, match="No shipped initial condition"):
@@ -242,6 +282,10 @@ def test_cite_references_verified_and_unconfirmed_uses_upstream_url(
     dlesym_cite = services.cite("dlesym-v1.0")
     assert "10.1029/2025AV001706" in dlesym_cite["bibtex"]
     assert "AGU Advances" in dlesym_cite["bibtex"]
+
+    md_cite = services.cite("md-1.5")
+    assert "2604.13481" in md_cite["bibtex"]
+    assert "Hall, Kyle J. C." in md_cite["bibtex"] and "Molina, Maria J." in md_cite["bibtex"]
 
     arches_cite = services.cite("archesclimate-ssp")
     assert arches_cite["entries"] == []

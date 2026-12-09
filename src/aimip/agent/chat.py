@@ -33,14 +33,32 @@ from langsmith import tracing_context
 
 MAX_CALLS = 12
 RESULT_BUDGET = 32000
-SYSTEM = """You assist with AIMIP, a portable climate-emulator console. Canonical models:
+SYSTEM = """You assist with aimip-claima (the command is `aimip`), a portable climate-emulator console. Canonical models:
 ace2-era5, ace2-shield, ace2s-shield-plus, ace2-eamv3, hiro-ace (AMIP, 6-hour steps);
 ace2-som (slab ocean, scenarios 1xCO2 and 3xCO2: name the forcing set), ace2s and hiro-acev2
 (2014-2023, stochastic); samudrace-cm4 and samudrace-e3smv3 (coupled atmosphere-ocean, one step
 = 5 days, noleap calendar); dlesym-v1.0, dlesym-v1.1, dlesym-v0-isccp (Earth2Studio DLESyM,
 coupled, start from ERA5 at any 6-hourly --start 1940-2023, steps are 6 h, no forcing; only
-dlesym-v1.1 takes --members); archesclimate-ssp (monthly IPSL emulator, --start
-2015-01-01T00:00:00 only, steps are months up to 1029, forcing set ssp434 or ssp585).
+dlesym-v1.1 takes --members); dlesym-aimip (the AIMIP version: dlesym-v0-isccp with the SST
+prescribed from the AIMIP forcing, --start 1978-10-03 .. 2024-12-28, the authors' members start
+1978-10-03 .. 07 at 00 UTC, steps are 6 h up to the end of 2024); archesclimate-ssp (monthly IPSL emulator, --start
+2015-01-01T00:00:00 only, steps are months up to 1029, forcing set ssp434 or ssp585);
+archesweather and archesweathergen (AIMIP ERA5 emulators on 1 degree, --start 1978-09-30T00:00:00
+only, steps are days up to 16894, forced by monthly SST/sea ice; only archesweathergen takes --members);
+samudra-om4 (global ocean emulator of GFDL OM4, 5-day julian steps on YYYY-MM-DDT12:00:00,
+even --steps >= 2, replays OM4 window staged from OSN);
+md-1.5 (Monthly Diffusion v0.9 at 1.5 deg, stochastic monthly latent-diffusion atmosphere
+emulator, AIMIP monthly SST/SIC forcing 1978-10-01..2025-01-01, requires >= 10y spin-up,
+upstream publishes no initial state so pass --ic <era5_monthly.nc> or stage inputs/md-1.5/ic/);
+camulator (CAM6 / ERA5-scaled atmosphere emulator, 6-hourly noleap steps, 69 published starts
+1980-01-01 and Jan 1 / Jul 1 of 1981-2014, forcing sets camulator-cyclic-1yr or
+camulator-branch-1980-2014);
+cbottle-3d (conditional atmospheric state generator, NOT a time-stepping simulation: independent
+draws conditioned on date/time + PCMDI AMIP monthly SST 1940-01-01..2022-12-16, no --ic,
+batch_size=4, daily_synoptic cadence);
+spherical-dyffusion (probabilistic 6-hourly 1 deg FV3GFS emulator, repeating 365-day SST cycle
+from --start 2021-MM-DDT00:00:00, exact daily coarsening coarsen_factor=4 -> nominal cycle
+months 0001-01.., summarized by predicted air_temperature_7 rather than prescribed ocean SST).
 Call list_models or show_model for the current catalogue, forcing windows, calendars, and limits.
 If a model's files are missing and automatic download is disabled, tell the user to run
 `aimip fetch -m <model>` on the host or approve the host download prompt.
@@ -297,7 +315,7 @@ def repl(
 ) -> int:
     eff_tty = tty_path or os.environ.get("AIMIP_TTY_PATH") or "/dev/tty"
     write(
-        "AIMIP chat: proposals require typing the 8-hex plan digest prefix on /dev/tty. Type quit to exit."
+        "aimip-claima chat: proposals require typing the 8-hex plan digest prefix on /dev/tty. Type quit to exit."
     )
     while True:
         try:
@@ -344,7 +362,7 @@ def repl(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="aimip chat",
-        description="Interactive AIMIP assistant (human /dev/tty digest confirmation required for runs; no --yes flag).",
+        description="Interactive aimip-claima assistant (human /dev/tty digest confirmation required for runs; no --yes flag).",
     )
     parser.add_argument(
         "--model",

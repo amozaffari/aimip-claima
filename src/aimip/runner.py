@@ -71,6 +71,7 @@ import yaml
 
 from . import __version__
 from .errors import ConfigError, MissingAssetsError, ValidationError
+from .outputs import check_output_files
 from .ic import (
     ICFileInfo,
     _default_companion_ocean_ic_path,
@@ -142,6 +143,8 @@ class SlurmOptions:
     time: str | None = None
     job_name: str | None = None
     scheduler: str = "slurm"
+    # MN5 (BSC MareNostrum 5): the QOS (acc_debug, acc_ehpc, ...) places the job; empty means no `--qos` line.
+    qos: str = ""
 
     def validate(self) -> SlurmOptions:
         """Validate all fields against shell and SLURM token allowlists."""
@@ -150,14 +153,22 @@ class SlurmOptions:
                 f"Invalid scheduler {self.scheduler!r}: expected 'slurm' or 'none'."
             )
         if self.scheduler == "slurm":
-            if not self.partition:
-                raise ConfigError("SLURM --partition must be non-empty when scheduler='slurm'.")
-            if self.partition == "CHANGE_ME":
+            # A partition is required unless a QOS is given (MN5: the QOS selects the partition, so the job script
+            # carries `--qos` and no `--partition`).
+            if not self.partition and not self.qos:
                 raise ConfigError(
-                    "SLURM --partition is set to 'CHANGE_ME' in site.json; "
-                    "pass --partition <name> or run `aimip site init`."
+                    "SLURM --partition must be non-empty when scheduler='slurm' "
+                    "(or give --qos, as on MN5)."
                 )
-            validate_slurm_token(self.partition, "SLURM --partition")
+            if self.partition:
+                if self.partition == "CHANGE_ME":
+                    raise ConfigError(
+                        "SLURM --partition is set to 'CHANGE_ME' in site.json; "
+                        "pass --partition <name> or run `aimip site init`."
+                    )
+                validate_slurm_token(self.partition, "SLURM --partition")
+            if self.qos:
+                validate_slurm_token(self.qos, "SLURM --qos")
 
             if self.account:
                 if self.account == "CHANGE_ME":
@@ -173,7 +184,8 @@ class SlurmOptions:
             validate_int_range(
                 self.cpus_per_task, "SLURM --cpus-per-task", min_value=1, max_value=256
             )
-            validate_slurm_mem(self.mem)
+            if self.mem:  # empty: no --mem line (MN5 refuses --mem; memory comes per core)
+                validate_slurm_mem(self.mem)
 
         if self.time is not None:
             validate_slurm_time(self.time)
@@ -193,8 +205,15 @@ class SlurmOptions:
         mem: str | None = None,
         time: str | None = None,
         job_name: str | None = None,
+        qos: str | None = None,
     ) -> SlurmOptions:
         """Merge CLI SLURM overrides over a loaded `SiteConfig`."""
+        eff_partition = site.partition
+        if partition is not None:
+            eff_partition = "" if partition.strip().lower() == "none" else partition
+        eff_qos = site.qos
+        if qos is not None:
+            eff_qos = "" if qos.strip().lower() == "none" else qos.strip()
         eff_account = site.account
         if account is not None:
             eff_account = "" if account.strip().lower() == "none" else account.strip()
@@ -202,16 +221,17 @@ class SlurmOptions:
         if gres is not None:
             eff_gres = "" if gres.strip().lower() == "none" else gres.strip()
         return cls(
-            partition=partition if partition is not None else site.partition,
+            partition=eff_partition,
             account=eff_account,
             gres=eff_gres,
             cpus_per_task=(
                 cpus_per_task if cpus_per_task is not None else site.cpus_per_task
             ),
-            mem=mem if mem is not None else site.mem,
+            mem=(("" if mem.strip().lower() == "none" else mem.strip()) if mem is not None else site.mem),
             time=time,
             job_name=job_name,
             scheduler=site.scheduler,
+            qos=eff_qos,
         ).validate()
 
 
@@ -246,6 +266,12 @@ def model_has_missing_files(
         missing = list(model.required_files)
         if model.family == "arches":
             missing.append("code/ArchesClimate-SSP")
+        elif model.family == "md":
+            missing.append("code/monthly-diffusion")
+        elif model.family == "camulator":
+            missing.append("code/miles-credit-camulator")
+        elif model.family == "sdyff":
+            missing.append("code/spherical-dyffusion")
         return missing
     missing: list[str] = []
     for rel in model.required_files:
@@ -256,6 +282,21 @@ def model_has_missing_files(
         code_dir = override if override else os.path.join(resolved_data, "code", "ArchesClimate-SSP")
         if not os.path.isdir(code_dir):
             missing.append("code/ArchesClimate-SSP")
+    elif model.family == "md":
+        override = os.environ.get("AIMIP_MD15_CODE")
+        code_dir = override if override else os.path.join(resolved_data, "code", "monthly-diffusion")
+        if not os.path.isdir(code_dir):
+            missing.append("code/monthly-diffusion")
+    elif model.family == "camulator":
+        override = os.environ.get("AIMIP_CAMULATOR_CODE")
+        code_dir = override if override else os.path.join(resolved_data, "code", "miles-credit-camulator")
+        if not os.path.isdir(code_dir):
+            missing.append("code/miles-credit-camulator")
+    elif model.family == "sdyff":
+        override = os.environ.get("AIMIP_SDYFF_CODE")
+        code_dir = override if override else os.path.join(resolved_data, "code", "spherical-dyffusion")
+        if not os.path.isdir(code_dir):
+            missing.append("code/spherical-dyffusion")
     return missing
 
 
@@ -600,7 +641,11 @@ def render_sbatch_script(
     ]
     if opts.scheduler == "slurm":
         lines.append(f"#SBATCH --job-name={job_name}")
-        lines.append(f"#SBATCH --partition={opts.partition}")
+        if opts.partition:
+            lines.append(f"#SBATCH --partition={opts.partition}")
+        if opts.qos:
+            # MN5: the QOS selects the partition (acc_ehpc, acc_debug, ...); there may be no partition line
+            lines.append(f"#SBATCH --qos={opts.qos}")
         if opts.account:
             lines.append(f"#SBATCH --account={opts.account}")
         if opts.gres:
@@ -609,7 +654,9 @@ def render_sbatch_script(
         # --cpus-per-task counts physical cores: without the hint Slurm on SMT nodes (Levante: 128 cores, 256
         # threads) hands out half as many cores with two threads each. Harmless where there is no SMT.
         lines.append("#SBATCH --hint=nomultithread")
-        lines.append(f"#SBATCH --mem={opts.mem}")
+        if opts.mem:
+            # MN5 refuses any job that sets --mem (memory is given per core); its site.json has mem "" -> no line
+            lines.append(f"#SBATCH --mem={opts.mem}")
         lines.append(f"#SBATCH --time={walltime}")
         lines.append(f"#SBATCH --output={validated_out}/slurm-%j.out")
         lines.append(f"#SBATCH --error={validated_out}/slurm-%j.err")
@@ -1317,8 +1364,13 @@ def build_inference_config(
     num_data_workers: int = 4,
     seed: int | None = None,
     fme_version: str = "2026.5.1",
+    outputs: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Construct a strict `fme.ace.InferenceConfig`-compatible dictionary (`dacite(strict=True)`)."""
+    """Construct a strict `fme.ace.InferenceConfig`-compatible dictionary (`dacite(strict=True)`).
+
+    *outputs* (resolved `--output` requests, `aimip.outputs.resolve_outputs`) become `data_writer.files`."""
+    from .outputs import fme_file_writers, steps_in_memory
+
     validated_exp = validate_run_path(experiment_dir, label="experiment_dir")
     validated_steps = validate_int_range(steps, "steps", min_value=1, max_value=10_000_000)
     validated_ckpt = validate_safe_path(checkpoint_path, label="checkpoint_path")
@@ -1344,7 +1396,7 @@ def build_inference_config(
     cfg: dict[str, Any] = {
         "experiment_dir": validated_exp,
         "n_forward_steps": validated_steps,
-        "forward_steps_in_memory": min(40, validated_steps),
+        "forward_steps_in_memory": steps_in_memory(validated_steps, outputs or []),
         "checkpoint_path": validated_ckpt,
         "n_ensemble_per_ic": validated_ens,
         "logging": {
@@ -1363,6 +1415,8 @@ def build_inference_config(
             "save_monthly_files": bool(save_monthly),
         },
     }
+    if outputs:
+        cfg["data_writer"]["files"] = fme_file_writers(outputs)
     # `fme 2026.10.0` adds explicit top-level `seed: int | None` on `InferenceConfig`,
     # whereas `fme 2026.5.1` rejects unknown keys under `dacite(strict=True)`.
     if fme_version == "2026.10.0" and seed is not None:
@@ -1526,6 +1580,7 @@ def prepare_run(
     forcing_set_name: str | None = None,
     save_monthly: bool = True,
     save_prediction: bool = False,
+    outputs: Sequence[dict[str, Any]] | None = None,
     mode: str = "dry-run",
     slurm_opts: SlurmOptions | None = None,
     site_config: SiteConfig | None = None,
@@ -1540,7 +1595,7 @@ def prepare_run(
             f"Invalid run mode {mode!r}: expected 'dry-run', 'submit', or 'local'."
         )
     if model.family != "fme":
-        # DLESyM and ArchesClimate-SSP run in the emulator environment (aimip/emu.py).
+        # DLESyM, ArchesClimate-SSP and ArchesWeather run in the emulator environment (aimip/emu.py).
         from .emu import prepare_emu_run
 
         return prepare_emu_run(
@@ -1548,6 +1603,7 @@ def prepare_run(
             ocean_ic_path=ocean_ic_path, members=members, seed=seed, lora_path=lora_path,
             forcing_set_name=forcing_set_name, mode=mode, slurm_opts=slurm_opts, site_config=site_config,
             playground_dir=playground_dir, data_dir=data_dir, auto_fetch=auto_fetch, argv=argv,
+            outputs=outputs,
         )
 
     norm_start = validate_iso_timestamp(start_iso, label="--start")
@@ -1832,6 +1888,8 @@ def prepare_run(
                 calendar=source_ic_info.calendar,
             )
 
+        if outputs:
+            raise ConfigError(f"--output is not available for the coupled model {model.name} yet.", field="output")
         config_dict = build_coupled_inference_config(
             experiment_dir=validated_out,
             steps=validated_steps,
@@ -1889,6 +1947,7 @@ def prepare_run(
             save_prediction=save_prediction,
             seed=resolved_seed,
             fme_version=model.fme_version,
+            outputs=outputs,
         )
 
     n_trajectories = ic_res.n_ic_samples * ic_res.n_ensemble_per_ic
@@ -1960,6 +2019,7 @@ def prepare_run(
         "checkpoint_sha256": ckpt_sha,
         "lora_checkpoint": validated_lora,
         "lora_info": lora_summary,
+        "outputs": list(outputs or []),
         "ic_path": effective_ic_info.path,
         "ic_sha256": effective_ic_sha,
         "source_ic_path": source_ic_info.path,
@@ -2013,6 +2073,7 @@ def prepare_run(
             "time": effective_slurm.time or default_walltime,
             "unclamped_estimated_time": unclamped_walltime,
             "walltime_capped": walltime_capped,
+            **({"qos": effective_slurm.qos} if effective_slurm.qos else {}),  # MN5; only when set
         },
         "slurm_job_id": slurm_job_id,
         "image_sha": _sanitize_env_string(os.environ.get("AIMIP_IMAGE_SHA")),
@@ -2516,6 +2577,8 @@ def exec_fme(out_dir: str) -> dict[str, Any]:
             manifest["wall_seconds"] = wall_seconds
             if caught_error is not None:
                 manifest["error"] = f"{type(caught_error).__name__}: {caught_error}"
+            if int(rc) == 0 and manifest.get("outputs"):
+                manifest["outputs_check"] = check_output_files(validated_out, manifest["outputs"])
             _write_json_atomic(manifest_path, manifest)
     finally:
         if inserted_overlay and active_overlay_dir:

@@ -27,7 +27,17 @@ PACKAGE_DEFAULT_REGISTRY_PATH = os.path.join(
 PLAYGROUND_PLACEHOLDER = "${PLAYGROUND}"
 DATA_PLACEHOLDER = "${DATA}"
 
-SUPPORTED_FAMILIES: tuple[str, ...] = ("fme", "e2s-dlesym", "arches")
+SUPPORTED_FAMILIES: tuple[str, ...] = (
+    "fme",
+    "e2s-dlesym",
+    "arches",
+    "geoarches",
+    "samudra",
+    "md",
+    "camulator",
+    "cbottle",
+    "sdyff",
+)
 ALLOWED_FME_MODULES: tuple[str, ...] = (
     "fme.ace.inference",
     "fme.coupled.inference",
@@ -84,7 +94,7 @@ MODEL_IC_PROVENANCE: dict[str, str] = {
     ),
     "hiro-ace": (
         "Shipped ic_1994.nc is allenai/HiRO-ACE initial_conditions/ic_2014.nc state 0 "
-        "(2014-01-01 state) relabelled to 1994-01-01T00:00:00 for AIMIP's experimental "
+        "(2014-01-01 state) relabelled to 1994-01-01T00:00:00 for aimip-claima's experimental "
         "1994-2014 extension outside the 2014-2022 training period; "
         "discard the first simulated year as spin-up."
     ),
@@ -113,7 +123,38 @@ MODEL_IC_PROVENANCE: dict[str, str] = {
     "dlesym-v1.0": "ERA5 state at --start fetched from ARCO-ERA5 at prepare time (no shipped IC).",
     "dlesym-v1.1": "ERA5 state at --start fetched from ARCO-ERA5 at prepare time (no shipped IC).",
     "dlesym-v0-isccp": "ERA5 state at --start fetched from ARCO-ERA5 at prepare time (no shipped IC).",
+    "dlesym-aimip": "ERA5 state at --start (1978-10-03..07 00 UTC for the authors' five AIMIP members) fetched from "
+                    "ARCO-ERA5 at prepare time (no shipped IC).",
     "archesclimate-ssp": "IPSL-CM6A-LR r1i1p1f1 scenario state of 2015-02 (previous state 2015-01) from gclyne/ArchesClimate-data.",
+    "archesweather": "ERA5 daily-mean state of 1978-09-30 (previous state 1978-09-29) from Zenodo 22795233 era5_1978_00h_sliced.nc.",
+    "archesweathergen": "ERA5 daily-mean state of 1978-09-30 (previous state 1978-09-29) from Zenodo 22795233 era5_1978_00h_sliced.nc.",
+    "samudra-om4": (
+        "Two 5-day OM4 ocean states ending at --start plus surface boundary fluxes "
+        "staged from OSN s3://m2lines-pubs/Samudra/OM4 at prepare time (no shipped IC; "
+        "starts before 2014-09-30T12:00:00 lie inside training/validation)."
+    ),
+    "md-1.5": (
+        "Upstream publishes no initial-state file (kjhall01/monthly-diffusion@b077d3bc). "
+        "Pass `--ic <path.nc>` (1.5 deg 121x240 or 0.25 deg 721x1440 monthly-mean ERA5 NetCDF, "
+        "or `<prev_run>/restart.nc`, under $AIMIP_DATA or your run root) or stage "
+        "`$AIMIP_DATA/inputs/md-1.5/ic/ic_<YYYY-MM-DD>.nc` (preset dates without `--ic`: "
+        "1978-10-01 authors' AIMIP start, 1979-01-01, 1985-01-01, 2015-01-01; ERA5 from "
+        "Copernicus/ECMWF Climate Data Store after 2025-07-02 is CC-BY-4.0)."
+    ),
+    "camulator": (
+        "69 published noleap initial-condition tensors (`init_camulator_condition_tensor_<date>T00Z.pth`: "
+        "1980-01-01, plus Jan 1 and Jul 1 of 1981-2014) from hf://willychap/camulator@01afc272 "
+        "(1980-01-01 and 1981-01-01 staged by default; other starts fetched & lock-verified on demand)."
+    ),
+    "cbottle-3d": (
+        "None — conditional atmospheric state generator without state memory "
+        "(each state is drawn independently given day_of_year, hour_of_day, and PCMDI-AMIP-1-1-9 "
+        "monthly mid-point SST tosbcs; --ic is refused)."
+    ),
+    "spherical-dyffusion": (
+        "1 deg FV3GFS repeating-annual-SST reference simulation (Zenodo 10791087, CC-BY-4.0; "
+        "12 monthly files labelled 2021, 2021-01-01T00:00:00 .. 2021-12-31T00:00:00)."
+    ),
 }
 
 SAMUDRACE_CM4_IC_SLUGS: tuple[tuple[str, str], ...] = (
@@ -752,7 +793,7 @@ def build_default_registry_payload(
     *,
     root_placeholder: str = DATA_PLACEHOLDER,
 ) -> dict[str, Any]:
-    """Construct the canonical registry JSON payload (10 fme models + 4 DLESyM/ArchesClimate models) with `${DATA}/...` paths and SHA-256s."""
+    """Construct the canonical registry JSON payload (10 fme models + 7 DLESyM/ArchesClimate/ArchesWeather models) with `${DATA}/...` paths and SHA-256s."""
     p = root_placeholder.rstrip("/")
 
     era5_hist_rels = [f"inputs/ace2-era5/amip-hist/forcing_{y}.nc" for y in range(1979, 2015)]
@@ -946,7 +987,7 @@ def build_default_registry_payload(
             "timestep_hours": 6,
             "stochastic": True,
             "default_n_ensemble_per_ic": 1,
-            "notes": "HiRO-ACE ACE2S stage (Ai2), stochastic; trained only on 9 years of X-SHiELD (2014-2022) and not expected by the authors to generalize outside training forcing. Here 2014-2022 (in amip-oos 2014-2024) is the training period, and amip-hist (1994-2014) is AIMIP's experimental extension outside training. Shipped ic_1994.nc is a HiRO 2014-01-01 state (ic_2014.nc[0]) relabelled to 1994-01-01; discard the first simulated year as spin-up.",
+            "notes": "HiRO-ACE ACE2S stage (Ai2), stochastic; trained only on 9 years of X-SHiELD (2014-2022) and not expected by the authors to generalize outside training forcing. Here 2014-2022 (in amip-oos 2014-2024) is the training period, and amip-hist (1994-2014) is aimip-claima's experimental extension outside training. Shipped ic_1994.nc is a HiRO 2014-01-01 state (ic_2014.nc[0]) relabelled to 1994-01-01; discard the first simulated year as spin-up.",
         },
         {
             "name": "ace2-som",

@@ -1,5 +1,7 @@
 # Development
 
+Developer reference for aimip-claima (Python package `aimip`). The command is `aimip`.
+
 ## Layout
 
 | path | content |
@@ -35,6 +37,17 @@ file that does not match. Derived files are built deterministically; changing a 
 writes into a NetCDF file) changes their hashes, so regenerate the lock with `aimip setup --write-lock` from a
 verified tree and review the diff.
 
+## Package and checkpoint pinning
+
+Like `venv/` and `venv-emu/`, `venv-camulator/` and `venv-sdyff/` pin exact `==`
+package versions in `container/constraints-camulator.txt` and `container/constraints-sdyff.txt` (with `#sha256=` on
+direct GitHub source archives such as `NVlabs/cBottle` and `ai2cm/modulus`, and `torch_harmonics==0.7.2` built with
+`--no-deps`), without `--require-hashes` on wheel installs and with configurable PyTorch wheel indices
+(`AIMIP_CAMULATOR_TORCH_INDEX` / `AIMIP_SDYFF_TORCH_INDEX`). Because those two environments pin `torch==2.4.1`
+(predating PyTorch 2.6's hardened `WeightsUnpickler`), cryptographic SHA-256 verification on `O_NOFOLLOW` file
+descriptors is the primary checkpoint gate, while `weights_only=True` and closed pickle allowlists act as a second
+defense-in-depth layer.
+
 ## Adding a model
 
 1. Pin its files: Hugging Face repository, revision and paths (see `emu_sources.json` for an example), sizes and
@@ -42,7 +55,10 @@ verified tree and review the diff.
 2. Add catalogue entries (`setup_data.build_artifact_catalog`) and lock entries.
 3. Add the registry entry (`registry.build_default_registry_payload`) and regenerate `registry.default.json`.
 4. If it does not run on `fme`, add a family runner (see `emu.py` / `emu_job.py`).
-5. Add tests, and run the model once from a fresh install before release.
+5. Record its output variables: run `python tools/model_variables/collect.py` in the main environment of an
+   installation with internet (it reads the fme checkpoints' variable names without downloading the weights) and
+   commit the new `src/aimip/model_variables.json`. A test fails until every model has an entry.
+6. Add tests, and run the model once from a fresh install before release.
 
 ## Releases
 
