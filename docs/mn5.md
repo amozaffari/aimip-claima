@@ -12,7 +12,7 @@ MN5 differs from the clusters `aimip` was written for (Levante, generic Slurm) i
 
    ```text
    drwxrws---  root       bsc32  /gpfs/scratch/bsc32
-   drwxr-sr-x  bsc032013  bsc32  /gpfs/scratch/bsc32/bsc032013
+   drwxr-sr-x  $USER      bsc32  /gpfs/scratch/bsc32/$USER
    ```
 
    The same holds for `/gpfs/projects/<group>` and for the EuroHPC project groups (`/gpfs/scratch/ehpc819`, …).

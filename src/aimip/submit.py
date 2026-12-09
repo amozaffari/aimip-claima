@@ -131,7 +131,7 @@ def _uid_name(uid: int) -> str:
 # sits in a root-owned directory of its Unix group that the whole group can write, without a sticky bit
 # (`drwxrws--- root bsc32 /gpfs/scratch/bsc32`, the same for `/gpfs/projects/<group>` and the EuroHPC project
 # groups such as `/gpfs/scratch/ehpc819`). The user's own directory below it is theirs alone
-# (`drwxr-sr-x bsc032013 bsc32 /gpfs/scratch/bsc32/bsc032013`). There is no location with room for model output
+# (`drwxr-sr-x $USER bsc32 /gpfs/scratch/bsc32/$USER`). There is no location with room for model output
 # that passes the rule (the home directory does, but its quota is 80 GB), so on MN5 aimip could not run at all.
 #
 # The exception is opt-in and narrow: `site.json` lists the group directories to accept in
