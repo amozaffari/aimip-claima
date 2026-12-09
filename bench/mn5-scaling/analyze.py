@@ -412,6 +412,76 @@ def figures(rows: list[dict], runs: list[dict], out: str) -> list[str]:
         fig.savefig(p, dpi=250)
         plt.close(fig)
         written.append(p)
+
+    # 6. Inference scaling in one row, for the CLAIMA EuroHPC proposal (section 3.1). Uses the proposal's figure
+    # style: navy / cyan series, grey axes without grid, navy headline, Avenir Next where installed.
+    if any(weak.values()):
+        navy, cyan, ink, muted, axis_c, ideal_c = "#003e6b", "#00ace5", "#4e4e4e", "#9a9e9f", "#c0cbcc", "#333333"
+        pcol = {"ACE2-ERA5": navy, "ArchesWeatherGen": cyan}
+        pmark = {"ACE2-ERA5": "s", "ArchesWeatherGen": "o"}
+        from matplotlib import font_manager
+        fam = "Avenir Next" if any(f.name == "Avenir Next" for f in font_manager.fontManager.ttflist) else "DejaVu Sans"
+        with plt.rc_context({"font.family": fam, "figure.facecolor": "white"}):
+            fig, ax = plt.subplots(1, 3, figsize=(8.0, 3.25))
+            gw = sorted({r["gpus"] for v in weak.values() for r in v})
+            ax[0].plot([gw[0], gw[-1]], [100, 100], ls=(0, (4, 3)), color=ideal_c, lw=0.9, zorder=2)
+            ax[0].annotate("ideal", (gw[0], 100), xytext=(0, 4), textcoords="offset points", fontsize=7.5,
+                           color=ink, va="bottom")
+            effs = {}
+            for m in models:
+                w = weak[m]
+                if not w:
+                    continue
+                xs = [r["gpus"] for r in w]
+                c, mk = pcol[m], pmark[m]
+                kw = dict(color=c, lw=1.8, marker=mk, ms=4.8, mec="white", mew=1.0, zorder=4, label=m)
+                ys = [100 * r["efficiency"] for r in w]
+                effs[m] = ys[-1]
+                ax[0].plot(xs, ys, **kw)
+                ax[0].annotate(f"{ys[-1]:.0f} %", (xs[-1], ys[-1]), xytext=(7, 0), textcoords="offset points",
+                               va="center", fontsize=8, color=c, fontweight="bold")
+                b = w[0]
+                ax[1].plot(xs, [b["sypd"] * x / b["gpus"] for x in xs], ls=(0, (4, 3)), color=c, lw=0.8, alpha=0.55,
+                           zorder=2)
+                ax[1].plot(xs, [r["sypd"] for r in w], **kw)
+                ax[1].annotate(f"{w[-1]['sypd']:,.0f}", (xs[-1], w[-1]["sypd"]), xytext=(7, 0),
+                               textcoords="offset points", va="center", fontsize=8, color=c, fontweight="bold")
+                ax[2].plot(xs, [r["gpu_util_active_pct"] for r in w], **kw)
+            titles = [("a  Weak-scaling efficiency", "weak-scaling efficiency, %"),
+                      ("b  Throughput", "simulated years / day"),
+                      ("c  GPU busy (computing)", "GPU utilisation, %")]
+            for a, (title, ylab) in zip(ax, titles):
+                log2_axis(a, gw)
+                a.set_xticks(gw, [f"{x:g}" for x in gw])
+                a.set_facecolor("white")
+                for s in ("top", "right"):
+                    a.spines[s].set_visible(False)
+                for s in ("left", "bottom"):
+                    a.spines[s].set_color(axis_c)
+                    a.spines[s].set_linewidth(1.0)
+                a.tick_params(colors=axis_c, labelcolor=ink, labelsize=7.5, which="both")
+                a.set_xlabel("H100 GPUs (4 per node)", fontsize=8, color=ink)
+                a.set_ylabel(ylab, fontsize=8, color=ink)
+                a.set_title(title, loc="left", fontsize=9.5, color=navy, fontweight="bold", pad=8)
+            ax[0].set_ylim(0, max([115.0] + [100 * r["efficiency"] + 8 for v in weak.values() for r in v]))
+            ax[1].set_yscale("log")
+            ax[2].set_ylim(0, 105)
+            for a in (ax[0], ax[1]):
+                a.set_xlim(a.get_xlim()[0], a.get_xlim()[1] * 1.7)  # room for end labels
+            handles = [plt.Line2D([], [], color=pcol[m], lw=1.8, marker=pmark[m], ms=4.8, mec="white") for m in models]
+            handles.append(plt.Line2D([], [], color=ideal_c, lw=0.9, ls=(0, (4, 3))))
+            ax[2].legend(handles, models + ["ideal"], loc="lower right", frameon=False, fontsize=7.5, labelcolor=ink,
+                         handlelength=2.4)
+            lo, hi = min(effs.values()), max(effs.values())
+            fig.text(0.012, 0.975, f"MN5 H100 INFERENCE: {lo:.0f}–{hi:.0f} % WEAK-SCALING EFFICIENCY ON {gw[-1]} GPUS",
+                     fontsize=11.5, color=navy, fontweight="bold", va="top")
+            fig.text(0.012, 0.895, "Measured December 2026 on MareNostrum 5 ACC; independent single-GPU runs, 2 per GPU",
+                     fontsize=8, color=muted, va="top")
+            fig.tight_layout(rect=(0, 0, 1, 0.84), w_pad=1.2)
+            p = os.path.join(out, "fig6_inference_scaling.png")
+            fig.savefig(p, dpi=300)
+            plt.close(fig)
+            written.append(p)
     return written
 
 

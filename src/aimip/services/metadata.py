@@ -111,7 +111,7 @@ DLESYM_BIBTEX = """@article{cresswellclay2025dlesym,
 
 ARCHESWEATHER_BIBTEX = """@article{singh2026archesweather,
   title   = {Evaluating Skill and Stability of {ArchesWeather} and {ArchesWeatherGen} under Multi-Decadal Climate Simulations},
-  author  = {Singh, Renu and Brunstein, Robert and Jost, Antonia and Rackow, Thomas and Monteleoni, Claire and Hasson, Yana and Lessig, Christian and Couairon, Guillaume},
+  author  = {Singh, Renu and Brunstein, Robert and Jost, Antonia and Hasson, Yana and Rackow, Thomas and Monteleoni, Claire and Lessig, Christian and Couairon, Guillaume},
   journal = {arXiv preprint},
   year    = {2026},
   eprint  = {2605.29976}
