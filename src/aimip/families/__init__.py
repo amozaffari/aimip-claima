@@ -40,7 +40,7 @@ from ..emu import (
     precheck_emu_request,
 )
 from ..errors import ConfigError, RegistryError, ValidationError
-from ..lora import inspect_lora, sha256_file
+from ..lora import check_lora_sidecar_base_model, inspect_lora, sha256_file
 from ..md15 import MD15_CODE_REL_DIR
 from ..outputs import resolve_outputs
 from ..plan_types import AssetRef, RunSpec
@@ -63,6 +63,7 @@ from ..runner import (
     model_has_missing_files,
     prepare_run,
     resolve_ic_and_members,
+    resolve_walltime_gpu_safety,
 )
 from ..setup_data import (
     ARCHES_ARCHIVE_SIZE,
@@ -126,6 +127,7 @@ class FamilyAdapter(Protocol):
         playground_dir: str | None = None,
         data_dir: str | None = None,
         manifest_mode: str = "dry-run",
+        replace: bool = False,
         argv: list[str] | None = None,
     ) -> dict[str, Any]: ...
 
@@ -390,6 +392,7 @@ class FmeFamilyAdapter:
                     field="lora",
                 )
             lora_info = inspect_lora(lora_path)
+            check_lora_sidecar_base_model(lora_path, model.name)
             lora_sha = sha256_file(lora_path)
 
         if spec.ocean_ic is not None and not model.is_coupled:
@@ -586,11 +589,21 @@ class FmeFamilyAdapter:
         members = int(validated["members"])
         req_time = validated.get("requested_walltime")
         max_wt = site.max_time or "12:00:00"
+        sealed_gpu = validated.get("_sealed_gpu_safety")
+        if isinstance(sealed_gpu, tuple) and len(sealed_gpu) == 2:
+            gpu_factor, gpu_label = int(sealed_gpu[0]), str(sealed_gpu[1])
+        else:
+            gpu_factor, gpu_label = resolve_walltime_gpu_safety(
+                site,
+                gres_override=validated.get("effective_gres"),
+                constraint_override=validated.get("effective_constraint"),
+            )
         wt, uncapped, capped = compute_slurm_walltime_details(
             steps=steps,
             timestep_hours=model.timestep_hours,
             n_trajectories=members,
             max_walltime=max_wt,
+            gpu_safety_factor=gpu_factor,
         )
         effective_time = str(req_time) if req_time else wt
         gpu_hours = round(
@@ -605,6 +618,8 @@ class FmeFamilyAdapter:
             "time": effective_time,
             "walltime_uncapped": uncapped,
             "walltime_capped": capped if not req_time else False,
+            "walltime_gpu_factor": gpu_factor,
+            "walltime_gpu_label": gpu_label,
             "gpu_hours_estimate": gpu_hours,
             "estimate_basis": "ACE2-ERA5 1x A100-80GB baseline (~0.064 GPU-h / model year)",
         }
@@ -761,6 +776,7 @@ class FmeFamilyAdapter:
         playground_dir: str | None = None,
         data_dir: str | None = None,
         manifest_mode: str = "dry-run",
+        replace: bool = False,
         argv: list[str] | None = None,
     ) -> dict[str, Any]:
         return prepare_run(
@@ -783,6 +799,8 @@ class FmeFamilyAdapter:
             playground_dir=playground_dir,
             data_dir=data_dir,
             auto_fetch=allow_fetch,
+            replace=replace,
+            sealed_gpu_safety=validated.get("_sealed_gpu_safety"),
             argv=argv,
         )
 
@@ -909,9 +927,9 @@ class EmuFamilyAdapter:
             )
             ensemble_strategy = "seeded_noise_members" if total_members > 1 else "single_member"
             ensemble_note = (
-                f"{total_members} stochastic latent-diffusion member(s) (250 reverse DDPM steps/month, seed={seed})."
+                f"{total_members} stochastic latent-diffusion member(s) (15 reverse DDPM steps/month, seed={seed})."
                 if total_members > 1
-                else f"Single latent-diffusion trajectory (250 reverse DDPM steps/month, seed={seed})."
+                else f"Single latent-diffusion trajectory (15 reverse DDPM steps/month, seed={seed})."
             )
             if spec.ic is not None:
                 ic_src = validate_visible_input_path(spec.ic, label="--ic")
@@ -1047,7 +1065,23 @@ class EmuFamilyAdapter:
         members = int(validated["members"])
         req_time = validated.get("requested_walltime")
         max_wt = site.max_time or "12:00:00"
-        wt, uncapped, capped = _emu_walltime(model.family, steps, members, max_wt, model.name)
+        sealed_gpu = validated.get("_sealed_gpu_safety")
+        if isinstance(sealed_gpu, tuple) and len(sealed_gpu) == 2:
+            gpu_factor, gpu_label = int(sealed_gpu[0]), str(sealed_gpu[1])
+        else:
+            gpu_factor, gpu_label = resolve_walltime_gpu_safety(
+                site,
+                gres_override=validated.get("effective_gres"),
+                constraint_override=validated.get("effective_constraint"),
+            )
+        wt, uncapped, capped = _emu_walltime(
+            model.family,
+            steps,
+            members,
+            max_wt,
+            model.name,
+            gpu_safety_factor=gpu_factor,
+        )
         gpu_hours = round(_emu_gpu_hours(model.family, steps, members, model.name), 6)
         if model.family == "e2s-dlesym":
             basis = "DLESyM 1x A100-80GB (~40 s / model year / member)"
@@ -1073,6 +1107,8 @@ class EmuFamilyAdapter:
             "time": str(req_time) if req_time else wt,
             "walltime_uncapped": uncapped,
             "walltime_capped": capped if not req_time else False,
+            "walltime_gpu_factor": gpu_factor,
+            "walltime_gpu_label": gpu_label,
             "gpu_hours_estimate": gpu_hours,
             "estimate_basis": basis,
         }
@@ -1410,6 +1446,7 @@ class EmuFamilyAdapter:
         playground_dir: str | None = None,
         data_dir: str | None = None,
         manifest_mode: str = "dry-run",
+        replace: bool = False,
         argv: list[str] | None = None,
     ) -> dict[str, Any]:
         return prepare_run(
@@ -1432,6 +1469,8 @@ class EmuFamilyAdapter:
             playground_dir=playground_dir,
             data_dir=data_dir,
             auto_fetch=allow_fetch,
+            replace=replace,
+            sealed_gpu_safety=validated.get("_sealed_gpu_safety"),
             argv=argv,
         )
 

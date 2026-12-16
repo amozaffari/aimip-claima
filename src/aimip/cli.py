@@ -11,7 +11,14 @@ import sys
 from typing import Any
 
 from . import __version__
-from .errors import EXIT_CODES, AimipError, ConfigError, ValidationError, enrich_error
+from .errors import (
+    EXIT_CODES,
+    AimipError,
+    ConfigError,
+    MissingAssetsError,
+    ValidationError,
+    enrich_error,
+)
 
 
 class _AimipArgumentParser(argparse.ArgumentParser):
@@ -100,6 +107,17 @@ def _add_slurm_args(parser: argparse.ArgumentParser) -> None:
         help="SLURM GPU generic resource override (defaults to site.json sbatch.gres; '' or 'none' omits --gres).",
     )
     slurm_grp.add_argument(
+        "--gpus-per-node",
+        dest="gpus_per_node",
+        default=None,
+        help="SLURM --gpus-per-node override ('' or 'none' omits --gpus-per-node).",
+    )
+    slurm_grp.add_argument(
+        "--gpus",
+        default=None,
+        help="SLURM --gpus override ('' or 'none' omits --gpus).",
+    )
+    slurm_grp.add_argument(
         "--cpus-per-task",
         type=int,
         default=None,
@@ -110,6 +128,21 @@ def _add_slurm_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="SLURM memory allocation override (defaults to site.json sbatch.mem); 'none' writes no --mem line "
         "(MN5 refuses --mem and gives memory per core).",
+    )
+    slurm_grp.add_argument(
+        "--qos",
+        default=None,
+        help="SLURM QoS override (defaults to site.json sbatch.qos; '' or 'none' omits --qos).",
+    )
+    slurm_grp.add_argument(
+        "--constraint",
+        default=None,
+        help="SLURM node constraint override (defaults to site.json sbatch.constraint; '' or 'none' omits --constraint).",
+    )
+    slurm_grp.add_argument(
+        "--hint",
+        default=None,
+        help="SLURM --hint override ('nomultithread' or 'none'; defaults to site.json sbatch.hint).",
     )
     slurm_grp.add_argument(
         "--time",
@@ -276,8 +309,13 @@ def _spec_from_cli_args(args: argparse.Namespace) -> Any:
             "qos": args.qos,
             "account": args.account,
             "gres": args.gres,
+            "gpus_per_node": args.gpus_per_node,
+            "gpus": args.gpus,
             "cpus_per_task": args.cpus_per_task,
             "mem": args.mem,
+            "qos": args.qos,
+            "constraint": args.constraint,
+            "hint": args.hint,
             "time": args.time,
             "job_name": args.job_name,
         },
@@ -407,6 +445,7 @@ def _cmd_cite(args: argparse.Namespace) -> int:
 
 
 def _cmd_plan(args: argparse.Namespace) -> int:
+    from .runner import format_unmeasured_gpu_walltime_note
     from .services import plan as svc_plan, render_plan_card
 
     spec = _spec_from_cli_args(args)
@@ -419,6 +458,26 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     )
     if args.json:
         return _emit_json_ok(resolved.to_dict())
+    res_meta = resolved.resources
+    if (
+        res_meta.get("scheduler") == "slurm"
+        and resolved.spec.mode != "local"
+        and not resolved.spec.resources.get("time")
+        and int(res_meta.get("walltime_gpu_factor") or 1) > 1
+    ):
+        from .services.cards import _hms_seconds
+
+        gpu_fac = max(1, int(res_meta.get("walltime_gpu_factor") or 1))
+        base_unc_s = _hms_seconds(str(res_meta.get("walltime_uncapped") or "")) // gpu_fac
+        cap_s = _hms_seconds(str(res_meta.get("time") or ""))
+        print(
+            format_unmeasured_gpu_walltime_note(
+                str(res_meta.get("walltime_gpu_label") or "unmeasured"),
+                str(res_meta.get("time") or ""),
+                capped_by_multiplier=bool(res_meta.get("walltime_capped") and base_unc_s <= cap_s),
+            ),
+            file=sys.stderr,
+        )
     print(render_plan_card(resolved, is_tty=sys.stdout.isatty()))
     return 0
 
@@ -442,24 +501,59 @@ def _build_slurm_and_site(args: argparse.Namespace) -> tuple[Any, Any]:
         qos=args.qos,
         account=args.account,
         gres=args.gres,
+        gpus_per_node=args.gpus_per_node,
+        gpus=args.gpus,
         cpus_per_task=args.cpus_per_task,
         mem=args.mem,
+        constraint=args.constraint,
+        hint=args.hint,
         time=args.time,
         job_name=args.job_name,
     )
     return slurm_opts, site_cfg
 
 
+def _get_model_for_discovery(
+    model_name: str,
+    *,
+    registry_path: str | None = None,
+    playground_dir: str | None = None,
+    data_dir: str | None = None,
+) -> ModelSpec:
+    from .services.core import _load_catalog_for_discovery
+    from .validators import validate_model_name
+
+    catalog = _load_catalog_for_discovery(
+        registry_path=registry_path,
+        playground_dir=playground_dir,
+        data_dir=data_dir,
+    )
+    validated = validate_model_name(model_name, allowed=set(catalog.keys()))
+    return catalog[validated]
+
+
 def _cmd_ic_list(args: argparse.Namespace) -> int:
     from .ic import list_model_ics, list_model_ocean_ics
 
-    spec = get_model(
+    spec = _get_model_for_discovery(
         args.model,
         registry_path=args.registry,
         playground_dir=args.playground,
         data_dir=args.data_dir,
     )
-    infos = list_model_ics(spec)
+    expected_ic_paths = (*spec.ic_files, *(spec.ocean_ic_files if spec.is_coupled else ()))
+    if any(not os.path.isfile(p) for p in expected_ic_paths):
+        raise MissingAssetsError(
+            f"Model {spec.name!r} is not downloaded yet; run 'aimip fetch -m {spec.name}' "
+            f"to inspect its IC files (or 'aimip show {spec.name}' for its published start dates).",
+            field="model",
+            next_command=f"aimip fetch -m {spec.name}",
+        )
+    infos = list_model_ics(
+        spec,
+        data_dir=args.data_dir,
+        playground_dir=args.playground,
+    )
     ocean_infos = list_model_ocean_ics(spec) if spec.is_coupled else []
     provenance = get_model_ic_provenance(spec.name, spec.notes)
 
@@ -474,7 +568,12 @@ def _cmd_ic_list(args: argparse.Namespace) -> int:
         return _emit_json_ok(payload)
 
     rows: list[list[str]] = []
-    if spec.is_coupled and len(ocean_infos) == len(infos):
+    if spec.family == "md" and not infos:
+        print(
+            "No initial-condition files staged under $AIMIP_DATA/inputs/md-1.5/ic/; "
+            "pass a monthly ERA5 NetCDF file via `--ic <era5_monthly.nc>`."
+        )
+    elif spec.is_coupled and len(ocean_infos) == len(infos):
         for info, o_info in zip(infos, ocean_infos):
             dims_str = "/".join(info.spatial_dims) if info.spatial_dims else "-"
             for idx, ts in enumerate(info.timestamps):
@@ -510,10 +609,13 @@ def _cmd_ic_spin(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
     if getattr(args, "collect", False):
         if not args.out:
             raise ConfigError("`aimip ic spin --collect` requires `--out <ic.nc>`.")
+        from .services import resolve_run_target
+        from .site_config import active_site_config_scope
+
         ref_ic: str | None = None
         ref_ocean_ic: str | None = None
         if args.model:
-            spec = get_model(
+            spec = _get_model_for_discovery(
                 args.model,
                 registry_path=args.registry,
                 playground_dir=args.playground,
@@ -523,16 +625,26 @@ def _cmd_ic_spin(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
                 ref_ic = spec.ic_files[0]
             if spec.ocean_ic_files and os.path.isfile(spec.ocean_ic_files[0]):
                 ref_ocean_ic = spec.ocean_ic_files[0]
-        resolved_spin = args.spin_dir or f"{args.out}.spin"
-        merged_info = collect_spin(
-            resolved_spin,
-            args.out,
-            out_ocean_ic_path=args.ocean_out,
-            target_time=args.to_time,
-            shipped_ic_reference=ref_ic,
-            shipped_ocean_ic_reference=ref_ocean_ic,
-            playground_dir=playground_dir,
-        )
+        site_cfg_path = getattr(args, "site_config", None)
+        with active_site_config_scope(site_cfg_path):
+            if args.spin_dir:
+                resolved_spin, _ = resolve_run_target(
+                    args.spin_dir,
+                    site_config_path=site_cfg_path,
+                    playground_dir=playground_dir,
+                )
+            else:
+                resolved_spin = f"{args.out}.spin"
+            merged_info = collect_spin(
+                resolved_spin,
+                args.out,
+                out_ocean_ic_path=args.ocean_out,
+                target_time=args.to_time,
+                shipped_ic_reference=ref_ic,
+                shipped_ocean_ic_reference=ref_ocean_ic,
+                playground_dir=playground_dir,
+                site_config_path=site_cfg_path,
+            )
         if args.json:
             return _emit_json_ok(merged_info.to_dict())
         dims_str = "/".join(merged_info.spatial_dims) if merged_info.spatial_dims else "-"
@@ -591,22 +703,27 @@ def _cmd_ic_spin(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
     elif args.spin_dir:
         effective_spin_dir = args.spin_dir
 
-    manifest = prepare_spin(
-        model=spec,
-        from_times=from_list,
-        to_time=args.to_time,
-        spin_dir=effective_spin_dir,
-        mode=mode,
-        seed=0 if args.seed is None else args.seed,
-        lora_path=args.lora,
-        forcing_set_name=args.forcing_set,
-        slurm_opts=slurm_opts,
-        site_config=site_cfg,
-        playground_dir=playground_dir,
-        data_dir=args.data_dir,
-        auto_fetch=auto_fetch,
-        argv=raw_argv,
-    )
+    from .site_config import active_site_config_scope
+
+    site_cfg_path = getattr(args, "site_config", None)
+    with active_site_config_scope(site_cfg_path):
+        manifest = prepare_spin(
+            model=spec,
+            from_times=from_list,
+            to_time=args.to_time,
+            spin_dir=effective_spin_dir,
+            mode=mode,
+            seed=0 if args.seed is None else args.seed,
+            lora_path=args.lora,
+            forcing_set_name=args.forcing_set,
+            slurm_opts=slurm_opts,
+            site_config=site_cfg,
+            site_config_path=site_cfg_path,
+            playground_dir=playground_dir,
+            data_dir=args.data_dir,
+            auto_fetch=auto_fetch,
+            argv=raw_argv,
+        )
 
     if args.print_sbatch_path:
         print(manifest["sbatch_path"])
@@ -646,7 +763,7 @@ def _cmd_collect(args: argparse.Namespace) -> int:
     ref_ic: str | None = None
     ref_ocean_ic: str | None = None
     if args.model:
-        spec = get_model(
+        spec = _get_model_for_discovery(
             args.model,
             registry_path=args.registry,
             playground_dir=args.playground,
@@ -657,15 +774,20 @@ def _cmd_collect(args: argparse.Namespace) -> int:
         if spec.ocean_ic_files and os.path.isfile(spec.ocean_ic_files[0]):
             ref_ocean_ic = spec.ocean_ic_files[0]
 
-    merged_info = collect_spin(
-        resolved_spin_dir,
-        args.out,
-        out_ocean_ic_path=args.ocean_out,
-        target_time=args.to_time,
-        shipped_ic_reference=ref_ic,
-        shipped_ocean_ic_reference=ref_ocean_ic,
-        playground_dir=playground_dir,
-    )
+    from .site_config import active_site_config_scope
+
+    site_cfg_path = getattr(args, "site_config", None)
+    with active_site_config_scope(site_cfg_path):
+        merged_info = collect_spin(
+            resolved_spin_dir,
+            args.out,
+            out_ocean_ic_path=args.ocean_out,
+            target_time=args.to_time,
+            shipped_ic_reference=ref_ic,
+            shipped_ocean_ic_reference=ref_ocean_ic,
+            playground_dir=playground_dir,
+            site_config_path=site_cfg_path,
+        )
     if args.json:
         return _emit_json_ok(merged_info.to_dict())
     dims_str = "/".join(merged_info.spatial_dims) if merged_info.spatial_dims else "-"
@@ -683,12 +805,14 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
     mode = _resolve_mode(args)
     spec = _spec_from_cli_args(args)
     auto_fetch = not bool(getattr(args, "no_fetch", False))
+    replace_flag = bool(getattr(args, "replace", False))
 
     if getattr(args, "approve", False):
         tty_path = os.environ.get("AIMIP_TTY_PATH") or "/dev/tty"
         attempt = execute_tty_plan_flow(
             spec,
             allow_fetch=auto_fetch,
+            replace=replace_flag,
             tty_path=tty_path,
             registry_path=args.registry,
             playground_dir=args.playground,
@@ -715,6 +839,7 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
     prepared = svc_prepare(
         spec,
         allow_fetch=auto_fetch,
+        replace=replace_flag,
         execute_local=(mode == "local" and not args.print_sbatch_path),
         registry_path=args.registry,
         playground_dir=args.playground,
@@ -923,11 +1048,13 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
     print(f"Run directory: {st['out_dir']}")
     print(f"Model:         {st['model']} (forcing_set={st['forcing_set'] or 'unknown'})")
-    print(f"State:         {st['state']}")
+    print(f"State:         {st.get('display_state') or st['state']}")
     if st.get("short_digest"):
         print(f"Digest:        {st['short_digest']}")
     if "spin_members_completed" in st:
         print(f"Spin members:  {st['spin_members_completed']}/{st['members']} completed")
+    if isinstance(st.get("progress"), dict) and st["progress"].get("summary"):
+        print(f"Progress:      {st['progress']['summary']}")
     print(f"Mode:          {st['mode']}")
     print(
         f"SLURM job ID:  {st['slurm_job_id'] or 'none'} "
@@ -949,13 +1076,20 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     from .services import watch as svc_watch
 
     stream = sys.stderr if args.json else sys.stdout
+    last_seen: tuple[str, str] | None = None
 
     def _on_tick(tick: dict[str, Any]) -> None:
-        jid = tick.get("job_id") or "-"
+        nonlocal last_seen
+        jid = str(tick.get("job_id") or "-")
+        cur_state = str(tick.get("state") or "unknown")
+        key = (cur_state, jid)
+        if key == last_seen:
+            return
+        last_seen = key
         el = tick.get("elapsed") or "00:00:00"
         print(
             f"[{tick['poll']}] {tick.get('run_name') or tick.get('run_dir')}  "
-            f"model={tick.get('model')}  state={tick['state']}  job={jid}  elapsed={el}",
+            f"model={tick.get('model')}  state={cur_state}  job={jid}  elapsed={el}",
             file=stream,
         )
 
@@ -973,7 +1107,7 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     if is_terminal:
         if st_upper != "COMPLETED":
             rc = EXIT_CODES["execution_error"]
-    elif args.max_polls is None and (final.get("slurm_job_id") or final.get("local_pid")):
+    elif args.max_polls is None and (final.get("slurm_job_id") or final.get("local_pid") or final.get("started_utc")):
         print("still running, watch timed out", file=stream)
         rc = EXIT_CODES["deadline"]
     if args.json:
@@ -1032,7 +1166,7 @@ def _cmd_ls(args: argparse.Namespace) -> int:
         [
             str(it["name"]),
             str(it.get("model") or "-"),
-            str(it.get("state") or "unknown"),
+            str(it.get("display_state") or it.get("state") or "unknown"),
             str(it.get("job_id") or "-"),
             str(it.get("start_time") or "-"),
             str(it.get("steps") if it.get("steps") is not None else "-"),
@@ -1069,23 +1203,68 @@ def _cmd_summary(args: argparse.Namespace) -> int:
     if args.json:
         return _emit_json_ok(summary)
 
+    var_names = list(summary["variables"].keys())
+    seen_months: dict[str, int] = {}
+    unique_labels = True
+    series_by_month: dict[str, dict[str, dict[str, Any]]] = {}
+    for v in var_names:
+        v_series = summary["variables"][v]["series"]
+        v_map: dict[str, dict[str, Any]] = {}
+        for row in v_series:
+            mlbl = str(row["month"])
+            if mlbl in v_map:
+                unique_labels = False
+            v_map[mlbl] = row
+            if mlbl not in seen_months:
+                seen_months[mlbl] = len(seen_months)
+        series_by_month[v] = v_map
+
+    def _cli_month_key(lbl: str) -> tuple[int, int, int, int, str]:
+        m = re.match(r"^(\d{1,6})-(\d{2})$", lbl)
+        if m:
+            return (0, int(m.group(1)), int(m.group(2)), seen_months[lbl], lbl)
+        return (1, 0, 0, seen_months[lbl], lbl)
+
+    ordered_months = sorted(seen_months, key=_cli_month_key) if unique_labels else []
+    n_months_disp = len(ordered_months) if unique_labels else int(summary["n_months"])
     print(
         f"Summary for {summary['out_dir']} "
-        f"({summary['n_samples']} member(s), {summary['n_months']} month(s), cos(lat) global mean):"
+        f"({summary['n_samples']} member(s), {n_months_disp} month(s), cos(lat) global mean):"
     )
-    var_names = list(summary["variables"].keys())
+    if not var_names:
+        return 0
     headers = ["MONTH", "COUNTS"] + [
         f"{v} ({summary['variables'][v]['units']})" for v in var_names
     ]
     rows: list[list[str]] = []
-    for m_idx in range(summary["n_months"]):
-        first_row = summary["variables"][var_names[0]]["series"][m_idx]
-        cnt_str = "-" if first_row["counts"] is None else str(first_row["counts"])
-        cells = [first_row["month"], cnt_str]
-        for v in var_names:
-            val = summary["variables"][v]["series"][m_idx]["ensemble_mean"]
-            cells.append("nan" if val is None else f"{val:.4f}")
-        rows.append(cells)
+    if unique_labels:
+        for mlbl in ordered_months:
+            cnt_val = next(
+                (
+                    series_by_month[v][mlbl]["counts"]
+                    for v in var_names
+                    if mlbl in series_by_month[v] and series_by_month[v][mlbl].get("counts") is not None
+                ),
+                None,
+            )
+            cnt_str = "-" if cnt_val is None else str(cnt_val)
+            cells = [mlbl, cnt_str]
+            for v in var_names:
+                row_v = series_by_month[v].get(mlbl)
+                val = row_v["ensemble_mean"] if row_v is not None else None
+                cells.append("nan" if val is None else f"{val:.4f}")
+            rows.append(cells)
+    else:
+        for m_idx in range(n_months_disp):
+            first_s = summary["variables"][var_names[0]]["series"]
+            first_row = first_s[m_idx] if m_idx < len(first_s) else {"month": f"month_{m_idx:04d}", "counts": None}
+            cnt_str = "-" if first_row["counts"] is None else str(first_row["counts"])
+            cells = [first_row["month"], cnt_str]
+            for v in var_names:
+                v_s = summary["variables"][v]["series"]
+                val = v_s[m_idx]["ensemble_mean"] if m_idx < len(v_s) else None
+                cells.append("nan" if val is None else f"{val:.4f}")
+            rows.append(cells)
 
     print(_format_table(headers, rows))
     return 0
@@ -1162,6 +1341,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         search_dirs=args.search_dirs or (),
         force_rebuild=args.force_rebuild,
         accept_derived=args.accept_derived,
+        progress_stream=None if (args.verify_only or args.write_lock) else sys.stderr,
     )
     if args.json:
         return _emit_json_ok(result)
@@ -1261,14 +1441,25 @@ def _cmd_site_init(args: argparse.Namespace) -> int:
         partition=args.partition,
         account=args.account,
         gres=args.gres,
+        gpus_per_node=args.gpus_per_node,
+        gpus=args.gpus,
         cpus_per_task=args.cpus_per_task,
         mem=args.mem,
+        qos=args.qos,
+        constraint=args.constraint,
+        hint=args.hint,
         max_time=args.max_time,
         run_root=args.run_root,
+        allow_group_parents=args.allow_group_parents,
         overwrite=args.overwrite,
-        qos=args.qos,
         trusted_group_parents=args.trusted_group_parents,
     )
+    if cfg.scheduler == "slurm" and args.run_root is None and cfg.run_root.startswith("${HOME}"):
+        print(
+            f"WARNING: --run-root not given; runs will write to {cfg.run_root} "
+            "(pass --run-root <scratch-dir> on HPC clusters with small $HOME quotas).",
+            file=sys.stderr,
+        )
     payload = {"path": target_path, "site": cfg.to_dict()}
     if args.json:
         return _emit_json_ok(payload)
@@ -1278,13 +1469,28 @@ def _cmd_site_init(args: argparse.Namespace) -> int:
         f"(preset={args.preset}, scheduler={cfg.scheduler}, runtime={cfg.runtime})."
     )
     if cfg.scheduler == "slurm":
+        extra = ""
+        if cfg.qos:
+            extra += f" qos={cfg.qos}"
+        if cfg.constraint:
+            extra += f" constraint={cfg.constraint}"
+        if cfg.hint != "nomultithread":
+            extra += f" hint={cfg.hint or '<none>'}"
+        if cfg.gpus_per_node:
+            gpu_tok = f"gpus-per-node={cfg.gpus_per_node}"
+        elif cfg.gpus:
+            gpu_tok = f"gpus={cfg.gpus}"
+        else:
+            gpu_tok = f"gres={cfg.gres or '<none>'}"
         print(
             f"SLURM defaults: partition={cfg.partition or '<none>'}"
             + (f" qos={cfg.qos}" if cfg.qos else "")
             + f" account={cfg.account or '<none>'} "
-            f"gres={cfg.gres or '<none>'} cpus={cfg.cpus_per_task} mem={cfg.mem or '<none>'} max_time={cfg.max_time}"
+            f"{gpu_tok} cpus={cfg.cpus_per_task} mem={cfg.mem or '<none>'} max_time={cfg.max_time}{extra}"
         )
     print(f"Run root:       {cfg.run_root}")
+    if cfg.allow_group_parents:
+        print("Group parents:  allowed (--allow-group-parents)")
     return 0
 
 
@@ -1305,13 +1511,30 @@ def _cmd_site_show(args: argparse.Namespace) -> int:
     print(f"Scheduler:      {cfg.scheduler}")
     print(f"Runtime:        {cfg.runtime}")
     if cfg.scheduler == "slurm":
+        extra = ""
+        if cfg.qos:
+            extra += f" qos={cfg.qos}"
+        if cfg.constraint:
+            extra += f" constraint={cfg.constraint}"
+        if cfg.hint != "nomultithread":
+            extra += f" hint={cfg.hint or '<none>'}"
+        if cfg.gpus_per_node:
+            gpu_tok = f"gpus-per-node={cfg.gpus_per_node}"
+        elif cfg.gpus:
+            gpu_tok = f"gpus={cfg.gpus}"
+        else:
+            gpu_tok = f"gres={cfg.gres or '<none>'}"
         print(
             f"SLURM defaults: partition={cfg.partition or '<none>'}"
             + (f" qos={cfg.qos}" if cfg.qos else "")
             + f" account={cfg.account or '<none>'} "
-            f"gres={cfg.gres or '<none>'} cpus={cfg.cpus_per_task} mem={cfg.mem or '<none>'} max_time={cfg.max_time}"
+            f"{gpu_tok} cpus={cfg.cpus_per_task} mem={cfg.mem or '<none>'} max_time={cfg.max_time}{extra}"
         )
     print(f"Run root:       {cfg.run_root}")
+    print(
+        "Group parents:  "
+        + ("allowed (--allow-group-parents)" if cfg.allow_group_parents else "refused (default)")
+    )
     return 0
 
 
@@ -1521,6 +1744,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Forbid automatic fetch-on-first-use when model files are missing.",
     )
+    p_run.add_argument(
+        "--replace",
+        action="store_true",
+        help="Replace a terminal run directory (completed, failed, timeout, cancelled) by moving it to <dir>.replaced-<timestamp>.",
+    )
     run_mode = p_run.add_mutually_exclusive_group()
     run_mode.add_argument("--dry-run", action="store_true", help="Write config, sbatch, plan.json, and manifest only.")
     run_mode.add_argument(
@@ -1662,7 +1890,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("out", help="Run name or output directory.")
     p_watch.add_argument("--interval", type=float, default=5.0, help="Seconds between polls (default: 5.0).")
     p_watch.add_argument("--max-polls", dest="max_polls", type=int, default=None, help="Optional maximum poll count.")
-    p_watch.add_argument("--timeout", type=float, default=3600.0, help="Maximum watch duration in seconds.")
+    p_watch.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Optional maximum watch duration in seconds (default: wait until completion).",
+    )
     p_watch.add_argument("--site-config", dest="site_config", default=None, help="Explicit site.json path.")
     p_watch.add_argument("--json", action="store_true", help="Emit JSON output.")
 
@@ -1852,13 +2085,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_site_init = site_sub.add_parser(
         "init",
-        help="Write $AIMIP_HOME/site.json from a preset (levante, generic-slurm, mn5, local) and overrides.",
+        help="Write $AIMIP_HOME/site.json from a preset (levante, jupiter, mn5, lumi, generic-slurm, local) and overrides.",
     )
     p_site_init.add_argument(
         "--preset",
-        choices=("levante", "generic-slurm", "mn5", "local"),
-        default="levante",
-        help="Site preset (default: levante).",
+        choices=("generic-slurm", "levante", "jupiter", "mn5", "lumi", "local"),
+        default="generic-slurm",
+        help="Site preset (default: generic-slurm).",
     )
     p_site_init.add_argument(
         "--out",
@@ -1900,14 +2133,40 @@ def build_parser() -> argparse.ArgumentParser:
         "--gres", default=None, help="Override SLURM --gres ('' or 'none' omits --gres)."
     )
     p_site_init.add_argument(
+        "--gpus-per-node",
+        dest="gpus_per_node",
+        default=None,
+        help="Override SLURM --gpus-per-node ('' or 'none' omits --gpus-per-node).",
+    )
+    p_site_init.add_argument(
+        "--gpus", default=None, help="Override SLURM --gpus ('' or 'none' omits --gpus)."
+    )
+    p_site_init.add_argument(
         "--cpus-per-task", type=int, default=None, help="Override SLURM --cpus-per-task."
     )
-    p_site_init.add_argument("--mem", default=None, help="Override SLURM --mem.")
+    p_site_init.add_argument(
+        "--mem", default=None, help="Override SLURM --mem ('' or 'none' omits --mem)."
+    )
+    p_site_init.add_argument(
+        "--qos", default=None, help="Override SLURM --qos ('' or 'none' omits --qos)."
+    )
+    p_site_init.add_argument(
+        "--constraint", default=None, help="Override SLURM --constraint ('' or 'none' omits --constraint)."
+    )
+    p_site_init.add_argument(
+        "--hint", default=None, help="Override SLURM --hint ('nomultithread' or 'none')."
+    )
     p_site_init.add_argument(
         "--max-time", default=None, help="Override default SLURM walltime cap HH:MM:SS."
     )
     p_site_init.add_argument(
         "--run-root", default=None, help="Override default run output root path or template."
+    )
+    p_site_init.add_argument(
+        "--allow-group-parents",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Allow setgid group-writable HPC project parents strictly above a private run_root (default: refused).",
     )
     p_site_init.add_argument(
         "--overwrite", action="store_true", help="Overwrite an existing site.json file."
@@ -1929,6 +2188,11 @@ def build_parser() -> argparse.ArgumentParser:
         "ui",
         help="Start the local aimip-claima web UI on 127.0.0.1 with a per-session token.",
     )
+
+    # Training parsers and handlers live in train_cli.py.
+    from .train_cli import add_train_parsers
+
+    add_train_parsers(subparsers)
 
     return parser
 
@@ -1954,90 +2218,99 @@ def main(argv: Sequence[str] | None = None) -> int:
     recorded_argv = ["aimip", *effective_argv]
 
     try:
-        args = parser.parse_args(effective_argv)
-        if args.command == "models":
-            return _cmd_models(args)
-        if args.command == "show":
-            return _cmd_show(args)
-        if args.command == "cite":
-            return _cmd_cite(args)
-        if args.command == "plan":
-            return _cmd_plan(args)
-        if args.command == "ic":
-            from .emu_catalog import EMU_MODELS
+        from .site_config import active_site_config_scope
 
-            no_ic_emu = {m for m in EMU_MODELS if m != "md-1.5"}
-            if getattr(args, "model", None) in no_ic_emu:
-                if args.model == "archesclimate-ssp":
-                    ic_origin = "the scenario's 2015 state."
-                elif args.model == "samudra-om4":
-                    ic_origin = "the OM4 ocean window at --start (staged from OSN by `aimip run`)."
-                elif args.model == "camulator":
-                    ic_origin = "its 69 published .pth initial-condition tensors (1980-01-01, Jan 1 & Jul 1 of 1981-2014)."
-                elif args.model == "cbottle-3d":
-                    ic_origin = "conditional draws without an initial state (conditioned on date/time and monthly SST)."
-                elif args.model == "spherical-dyffusion":
-                    ic_origin = "its 365-day FV3GFS reference cycle (Zenodo 10791087)."
-                else:
-                    ic_origin = "ERA5 at --start (fetched by `aimip run`)."
-                raise ConfigError(
-                    f"`aimip ic` works with the fme models only (plus md-1.5 NetCDF ICs); {args.model} starts from {ic_origin}",
-                    field="model",
-                )
-            if args.ic_command == "list":
-                return _cmd_ic_list(args)
-            if args.ic_command == "spin":
-                if getattr(args, "model", None) == "md-1.5":
+        args = parser.parse_args(effective_argv)
+        with active_site_config_scope(getattr(args, "site_config", None)):
+            if args.command == "models":
+                return _cmd_models(args)
+            if args.command == "show":
+                return _cmd_show(args)
+            if args.command == "cite":
+                return _cmd_cite(args)
+            if args.command == "plan":
+                return _cmd_plan(args)
+            if args.command == "ic":
+                from .emu_catalog import EMU_MODELS
+
+                no_ic_emu = {m for m in EMU_MODELS if m != "md-1.5"}
+                if getattr(args, "model", None) in no_ic_emu:
+                    if args.model == "archesclimate-ssp":
+                        ic_origin = "the scenario's 2015 state."
+                    elif args.model == "samudra-om4":
+                        ic_origin = "the OM4 ocean window at --start (staged from OSN by `aimip run`)."
+                    elif args.model == "camulator":
+                        ic_origin = "its 69 published .pth initial-condition tensors (1980-01-01, Jan 1 & Jul 1 of 1981-2014)."
+                    elif args.model == "cbottle-3d":
+                        ic_origin = "conditional draws without an initial state (conditioned on date/time and monthly SST)."
+                    elif args.model == "spherical-dyffusion":
+                        ic_origin = "its 365-day FV3GFS reference cycle (Zenodo 10791087)."
+                    elif args.model in ("archesweather", "archesweathergen"):
+                        ic_origin = "its shipped 1978-09-30T00:00:00 ERA5 daily state (Zenodo 22795233)."
+                    else:
+                        ic_origin = "ERA5 at --start (fetched by `aimip run`)."
                     raise ConfigError(
-                        "`aimip ic spin` uses fme's step runner; for md-1.5 run a multi-year rollout with "
-                        "`aimip run md-1.5 ...` and pass `<prev_run>/restart.nc` to `--ic`.",
+                        f"`aimip ic` works with the fme models only (plus md-1.5 NetCDF ICs); {args.model} starts from {ic_origin}",
                         field="model",
                     )
-                return _cmd_ic_spin(args, recorded_argv)
-        if args.command == "collect":
-            return _cmd_collect(args)
-        if args.command == "run":
-            return _cmd_run(args, recorded_argv)
-        if args.command == "submit":
-            return _cmd_submit(args)
-        if args.command == "verify-submit":
-            return _cmd_verify_submit(args)
-        if args.command == "exec-fme":
-            return _cmd_exec_fme(args)
-        if args.command == "lora":
-            if args.lora_command == "info":
-                return _cmd_lora_info(args)
-            if args.lora_command == "scale":
-                return _cmd_lora_scale(args)
-        if args.command == "status":
-            return _cmd_status(args)
-        if args.command == "watch":
-            return _cmd_watch(args)
-        if args.command == "logs":
-            return _cmd_logs(args)
-        if args.command == "ls":
-            return _cmd_ls(args)
-        if args.command == "cancel":
-            return _cmd_cancel(args)
-        if args.command == "summary":
-            return _cmd_summary(args)
-        if args.command == "doctor":
-            return _cmd_doctor(args)
-        if args.command == "approve":
-            return _cmd_approve(args)
-        if args.command == "completion":
-            return _cmd_completion(args)
-        if args.command == "setup":
-            return _cmd_setup(args)
-        if args.command == "bundle":
-            return _cmd_bundle(args)
-        if args.command == "fetch":
-            return _cmd_fetch(args)
-        if args.command == "site":
-            if args.site_command == "init":
-                return _cmd_site_init(args)
-            if args.site_command == "show":
-                return _cmd_site_show(args)
+                if args.ic_command == "list":
+                    return _cmd_ic_list(args)
+                if args.ic_command == "spin":
+                    if getattr(args, "model", None) == "md-1.5":
+                        raise ConfigError(
+                            "`aimip ic spin` uses fme's step runner; for md-1.5 run a multi-year rollout with "
+                            "`aimip run md-1.5 ...` and pass `<prev_run>/restart.nc` to `--ic`.",
+                            field="model",
+                        )
+                    return _cmd_ic_spin(args, recorded_argv)
+            if args.command == "collect":
+                return _cmd_collect(args)
+            if args.command == "run":
+                return _cmd_run(args, recorded_argv)
+            if args.command == "submit":
+                return _cmd_submit(args)
+            if args.command == "verify-submit":
+                return _cmd_verify_submit(args)
+            if args.command == "exec-fme":
+                return _cmd_exec_fme(args)
+            if args.command == "lora":
+                if args.lora_command == "info":
+                    return _cmd_lora_info(args)
+                if args.lora_command == "scale":
+                    return _cmd_lora_scale(args)
+            if args.command == "status":
+                return _cmd_status(args)
+            if args.command == "watch":
+                return _cmd_watch(args)
+            if args.command == "logs":
+                return _cmd_logs(args)
+            if args.command == "ls":
+                return _cmd_ls(args)
+            if args.command == "cancel":
+                return _cmd_cancel(args)
+            if args.command == "summary":
+                return _cmd_summary(args)
+            if args.command == "doctor":
+                return _cmd_doctor(args)
+            if args.command == "approve":
+                return _cmd_approve(args)
+            if args.command == "completion":
+                return _cmd_completion(args)
+            if args.command == "setup":
+                return _cmd_setup(args)
+            if args.command == "bundle":
+                return _cmd_bundle(args)
+            if args.command == "fetch":
+                return _cmd_fetch(args)
+            if args.command == "site":
+                if args.site_command == "init":
+                    return _cmd_site_init(args)
+                if args.site_command == "show":
+                    return _cmd_site_show(args)
+            if args.command in ("train", "exec-train"):
+                from .train_cli import dispatch as _train_dispatch
+
+                return _train_dispatch(args)
     except AimipError as exc:
         enrich_error(exc)
         print(f"aimip error: {exc}", file=sys.stderr)

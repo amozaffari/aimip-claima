@@ -37,6 +37,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -248,9 +249,18 @@ def _work_seconds(family: str, steps: int, members: int, model: str | None) -> f
     return steps * ARCHES_SECONDS_PER_MONTH * members
 
 
-def _walltime(family: str, steps: int, members: int, max_time: str, model: str | None = None) -> tuple[str, str, bool]:
+def _walltime(
+    family: str,
+    steps: int,
+    members: int,
+    max_time: str,
+    model: str | None = None,
+    *,
+    gpu_safety_factor: int = 1,
+) -> tuple[str, str, bool]:
     work = _work_seconds(family, steps, members, model)
-    want = max(EMU_MIN_WALLTIME, int(EMU_SAFETY * (EMU_FIXED_SECONDS + work)))
+    base_want = max(EMU_MIN_WALLTIME, int(EMU_SAFETY * (EMU_FIXED_SECONDS + work)))
+    want = base_want * max(1, int(gpu_safety_factor))
     cap = _parse_hms(max_time) if max_time else 12 * 3600
     return validate_slurm_time(_format_hms(min(want, cap))), _format_hms(want), want > cap
 
@@ -715,7 +725,7 @@ def _stage_dlesym_ic(out_dir: str) -> str:
         if has_stderr_fd:
             res = subprocess.run(
                 [py, "-I", "-m", EMU_JOB_MODULE, "stage", out_dir],
-                env=_job_env(out_dir, py),
+                env=_job_env(out_dir, py, allow_network_proxy=True),
                 stdout=sys.stderr,
                 stderr=sys.stderr,
                 check=False,
@@ -723,7 +733,7 @@ def _stage_dlesym_ic(out_dir: str) -> str:
         else:
             res = subprocess.run(
                 [py, "-I", "-m", EMU_JOB_MODULE, "stage", out_dir],
-                env=_job_env(out_dir, py),
+                env=_job_env(out_dir, py, allow_network_proxy=True),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -762,7 +772,7 @@ def _stage_samudra_window(out_dir: str) -> tuple[str, str, int, int]:
         if has_stderr_fd:
             res = subprocess.run(
                 [py, "-I", "-m", EMU_JOB_MODULE, "stage", out_dir],
-                env=_job_env(out_dir, py),
+                env=_job_env(out_dir, py, allow_network_proxy=True),
                 stdout=sys.stderr,
                 stderr=sys.stderr,
                 check=False,
@@ -770,7 +780,7 @@ def _stage_samudra_window(out_dir: str) -> tuple[str, str, int, int]:
         else:
             res = subprocess.run(
                 [py, "-I", "-m", EMU_JOB_MODULE, "stage", out_dir],
-                env=_job_env(out_dir, py),
+                env=_job_env(out_dir, py, allow_network_proxy=True),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -810,7 +820,48 @@ _STRIPPED_JOB_ENV_KEYS: frozenset[str] = frozenset(
 )
 
 
-def _job_env(out_dir: str, py_exe: str | None = None) -> dict[str, str]:
+_NETWORK_PROXY_ENV_KEYS: tuple[str, ...] = (
+    "http_proxy",
+    "https_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+)
+
+_NETWORK_CA_ENV_KEYS: tuple[str, ...] = (
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "AWS_CA_BUNDLE",
+)
+
+
+def _resolve_valid_ca_bundle(var_name: str, raw_path: str) -> str | None:
+    if not raw_path.startswith("/"):
+        print(f"aimip: warning: ignoring {var_name}={raw_path} (not an absolute path)", file=sys.stderr)
+        return None
+    try:
+        real = os.path.realpath(raw_path)
+        st = os.stat(real)
+    except OSError:
+        print(f"aimip: warning: ignoring {var_name}={raw_path} (file not found)", file=sys.stderr)
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        print(f"aimip: warning: ignoring {var_name}={raw_path} (not a regular file)", file=sys.stderr)
+        return None
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        print(f"aimip: warning: ignoring {var_name}={raw_path} (group- or world-writable)", file=sys.stderr)
+        return None
+    if st.st_uid not in (0, os.geteuid()):
+        print(f"aimip: warning: ignoring {var_name}={raw_path} (not owned by root or you)", file=sys.stderr)
+        return None
+    return real
+
+
+def _job_env(out_dir: str, py_exe: str | None = None, *, allow_network_proxy: bool = False) -> dict[str, str]:
     from .submit import sanitized_subprocess_env
 
     clean_parent = sanitized_subprocess_env()
@@ -819,6 +870,17 @@ def _job_env(out_dir: str, py_exe: str | None = None) -> dict[str, str]:
         for k, v in clean_parent.items()
         if k.startswith(("AIMIP_", "SLURM_", "CUDA_", "NVIDIA_")) and k not in _STRIPPED_JOB_ENV_KEYS
     }
+    if allow_network_proxy:
+        for pk in _NETWORK_PROXY_ENV_KEYS:
+            pval = clean_parent.get(pk)
+            if pval:
+                env[pk] = pval
+        for ck in _NETWORK_CA_ENV_KEYS:
+            cval = clean_parent.get(ck)
+            if cval:
+                resolved_ca = _resolve_valid_ca_bundle(ck, cval)
+                if resolved_ca is not None:
+                    env[ck] = resolved_ca
     if os.environ.get("LD_LIBRARY_PATH"):
         # Apptainer --nv and HPC CUDA modules expose host driver libraries via LD_LIBRARY_PATH.
         env["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH"]
@@ -859,15 +921,20 @@ def prepare_emu_run(
     data_dir: str | None,
     auto_fetch: bool,
     argv: Sequence[str] | None,
+    replace: bool = False,
+    sealed_gpu_safety: tuple[int, str] | None = None,
     outputs: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     from .runner import (   # local import: runner imports this module
         SlurmOptions,
         default_out_dir,
         ensure_model_files_ready,
+        format_unmeasured_gpu_walltime_note,
+        handle_existing_run_dir_for_prepare,
         model_has_missing_files,
         render_sbatch_script,
         resolve_active_lock_sha256,
+        resolve_walltime_gpu_safety,
     )
 
     seed_explicit = seed is not None
@@ -905,7 +972,10 @@ def prepare_emu_run(
         validated_out = validate_run_path(out_dir, label="--out")
     else:
         validated_out = default_out_dir(
-            model.name, req["start"], extra_entropy=f"{req['steps']}|{req['members']}|{resolved_seed}|{req['scenario']}"
+            model.name,
+            req["start"],
+            extra_entropy=f"{req['steps']}|{req['members']}|{resolved_seed}|{req['scenario']}",
+            site_config=site_config,
         )
     if resolved_playground:
         pg = resolved_playground.rstrip("/")
@@ -914,16 +984,11 @@ def prepare_emu_run(
                 f"Refusing to write run outputs ({validated_out}) inside $AIMIP_PLAYGROUND ({pg}); choose another --out."
             )
     manifest_path = validate_run_path(f"{validated_out}/aimip-manifest.json", label="aimip-manifest.json")
-    if os.path.isfile(manifest_path):
-        try:
-            with open(manifest_path, encoding="utf-8") as fh:
-                prev = json.load(fh)
-            if isinstance(prev, dict) and "finished" in prev:
-                raise ConfigError(f"Refusing to overwrite completed run directory {validated_out}; choose a new --out path.")
-        except (OSError, json.JSONDecodeError):
-            pass
+    handle_existing_run_dir_for_prepare(validated_out, replace=replace)
 
     if model_has_missing_files(model, playground_dir=playground_dir, data_dir=data_dir):
+        if auto_fetch:
+            _runtime_python_for_family(model.family)
         model = ensure_model_files_ready(model, playground_dir=playground_dir, data_dir=data_dir, auto_fetch=auto_fetch)
     data_root = resolve_data_dir(data_dir, playground_dir=resolved_playground)
 
@@ -942,6 +1007,7 @@ def prepare_emu_run(
             f"got {pkg_sha[model.checkpoint]}."
         )
 
+    runtime_py = _runtime_python_for_family(model.family)
     effective_slurm = slurm_opts.validate() if slurm_opts is not None else SlurmOptions.from_site(active_site)
     makedirs_no_group_other_write(validated_out)
 
@@ -1353,9 +1419,41 @@ def prepare_emu_run(
     ic_sha = sha256_file(ic_file) if ic_file is not None else None
 
     max_time = getattr(active_site, "max_time", "12:00:00") or "12:00:00"
-    default_walltime, unclamped, capped = _walltime(model.family, req["steps"], req["members"], max_time, model.name)
+    if sealed_gpu_safety is not None:
+        gpu_factor, gpu_label = int(sealed_gpu_safety[0]), str(sealed_gpu_safety[1])
+    else:
+        gpu_factor, gpu_label = resolve_walltime_gpu_safety(
+            active_site,
+            gres_override=effective_slurm.gres,
+            constraint_override=effective_slurm.constraint,
+        )
+    default_walltime, unclamped, capped = _walltime(
+        model.family,
+        req["steps"],
+        req["members"],
+        max_time,
+        model.name,
+        gpu_safety_factor=gpu_factor,
+    )
+    _, _, base_capped = _walltime(
+        model.family,
+        req["steps"],
+        req["members"],
+        max_time,
+        model.name,
+        gpu_safety_factor=1,
+    )
+    if effective_slurm.scheduler == "slurm" and effective_slurm.time is None and gpu_factor > 1:
+        print(
+            format_unmeasured_gpu_walltime_note(
+                gpu_label,
+                default_walltime,
+                capped_by_multiplier=bool(capped and not base_capped),
+            ),
+            file=sys.stderr,
+        )
     walltime_capped = bool(effective_slurm.time is None and capped)
-    if effective_slurm.scheduler == "slurm" and walltime_capped:
+    if effective_slurm.scheduler == "slurm" and effective_slurm.time is None and base_capped:
         print(f"aimip warning: estimated walltime {unclamped} exceeds the site limit {max_time}; clamped. "
               "Split the run or pass --time.", file=sys.stderr)
     expected_s = _gpu_hours(model.family, req["steps"], req["members"], model.name) * 3600
@@ -1454,14 +1552,19 @@ def prepare_emu_run(
             "scheduler": effective_slurm.scheduler, "partition": effective_slurm.partition,
             "account": effective_slurm.account, "gres": effective_slurm.gres,
             "cpus_per_task": effective_slurm.cpus_per_task, "mem": effective_slurm.mem,
+            **({"qos": effective_slurm.qos} if effective_slurm.qos else {}),
+            **({"constraint": effective_slurm.constraint} if effective_slurm.constraint else {}),
+            **({"gpus_per_node": effective_slurm.gpus_per_node} if effective_slurm.gpus_per_node else {}),
+            **({"gpus": effective_slurm.gpus} if effective_slurm.gpus else {}),
+            **({"hint": effective_slurm.hint} if effective_slurm.hint != "nomultithread" else {}),
             "time": effective_slurm.time or default_walltime, "unclamped_estimated_time": unclamped,
             "walltime_capped": walltime_capped,
             **({"qos": effective_slurm.qos} if effective_slurm.qos else {}),  # MN5; only when set
         },
         "slurm_job_id": None,
         "image_sha": (os.environ.get("AIMIP_IMAGE_SHA") or "")[:256],
-        "runtime_env": os.path.dirname(os.path.dirname(_runtime_python_for_family(model.family))),
-        "runtime_python": _runtime_python_for_family(model.family),
+        "runtime_env": os.path.dirname(os.path.dirname(runtime_py)),
+        "runtime_python": runtime_py,
         "config_sha256": _config_sha(config_path),
         "created_utc": _now_utc(),
     }
@@ -1856,8 +1959,33 @@ def exec_emu(validated_out: str, manifest: dict[str, Any], manifest_path: str) -
     t0 = time.monotonic()
     rc = 1
     err: str | None = None
+    caught_cfg_err: ConfigError | None = None
     try:
         py = _runtime_python_for_family(str(job["family"]))
+        from .runner import _parse_torch_cuda_tag, _query_host_driver_cuda_version, check_host_cuda_driver_for_torch
+
+        drv_ver = _query_host_driver_cuda_version()
+        if drv_ver is not None and drv_ver < (13, 0):
+            probe = subprocess.run(
+                [
+                    py,
+                    "-I",
+                    "-c",
+                    "import torch; print(getattr(getattr(torch, 'version', None), 'cuda', '') or getattr(torch, '__version__', '') or '')",
+                ],
+                env=_job_env(validated_out, py),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            if probe.returncode == 0:
+                py_cu = _parse_torch_cuda_tag(probe.stdout or "")
+                if py_cu:
+                    check_host_cuda_driver_for_torch(
+                        py_cu,
+                        model_name=str((manifest.get("registry_entry") or {}).get("name") or job.get("model") or ""),
+                    )
         res = subprocess.run([py, "-I", "-m", EMU_JOB_MODULE, "run", validated_out],
                              env=_job_env(validated_out, py), check=False)
         rc = int(res.returncode)
@@ -1865,6 +1993,10 @@ def exec_emu(validated_out: str, manifest: dict[str, Any], manifest_path: str) -
             err = "the rollout became unstable (non-finite or out-of-band month): see result.unstable_from"
         elif rc != 0:
             err = f"emulator job exited with rc={rc} (see slurm-*.err)"
+    except ConfigError as exc:
+        err = f"{type(exc).__name__}: {exc}"
+        rc = 1
+        caught_cfg_err = exc
     except BaseException as exc:   # noqa: BLE001 - recorded, then re-raised below
         err = f"{type(exc).__name__}: {exc}"
         rc = 1
@@ -1887,6 +2019,8 @@ def exec_emu(validated_out: str, manifest: dict[str, Any], manifest_path: str) -
             except (OSError, json.JSONDecodeError):
                 pass
         _write_json_atomic(manifest_path, manifest)
+    if caught_cfg_err is not None:
+        raise caught_cfg_err
     if rc != 0:
         raise SystemExit(rc)
     return manifest

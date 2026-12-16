@@ -24,13 +24,14 @@ import collections
 from collections.abc import Sequence
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
 import time
 from typing import Any
 
-from .errors import ConfigError, ValidationError
+from .errors import AimipError, ConfigError, ValidationError
 from .validators import validate_run_path, validate_safe_path, validate_slurm_job_id
 
 MONTHLY_PREDICTIONS_FILENAME = "monthly_mean_predictions.nc"
@@ -121,8 +122,11 @@ def _parse_sacct_pipe_lines(
     lines: Sequence[str],
     target_job_id: str | None = None,
 ) -> dict[str, str] | None:
-    """Parse pipe-delimited `JobID|State|Elapsed|ExitCode` lines (`sacct -P` / `sacct.txt`)."""
-    fallback: dict[str, str] | None = None
+    """Parse pipe-delimited `JobID|State|Elapsed|ExitCode` lines (`sacct -P` / `sacct.txt`).
+
+    When *target_job_id* is given, requires an exact allocation ID match (`jid == target_job_id`)
+    so job steps such as `123.0` or `123.batch` are never mistaken for allocation `123`.
+    """
     non_step_fallback: dict[str, str] | None = None
     for raw_line in lines:
         line = raw_line.strip()
@@ -140,13 +144,13 @@ def _parse_sacct_pipe_lines(
             "elapsed": parts[2].strip(),
             "exit_code": parts[3].strip(),
         }
-        if target_job_id and jid == target_job_id:
-            return rec
+        if target_job_id is not None:
+            if jid == target_job_id:
+                return rec
+            continue
         if "." not in jid and non_step_fallback is None:
             non_step_fallback = rec
-        if fallback is None:
-            fallback = rec
-    return non_step_fallback or fallback
+    return non_step_fallback
 
 
 def _format_elapsed_value(raw_elapsed: Any) -> str:
@@ -258,9 +262,11 @@ def _parse_sacct_json_file(
         norm = _normalize_sacct_json_job(entry)
         if norm is None:
             continue
-        if target_job_id and norm["job_id"] == target_job_id:
-            return norm
-        if fallback is None:
+        if target_job_id is not None:
+            if norm["job_id"] == target_job_id:
+                return norm
+            continue
+        if "." not in norm["job_id"] and fallback is None:
             fallback = norm
     return fallback
 
@@ -293,6 +299,7 @@ def _query_sacct_with_raw(job_id: str) -> tuple[dict[str, str] | None, str | Non
                 sacct_bin,
                 "-j",
                 validated_id,
+                "--allocations",
                 "--format=JobIDRaw,State,Elapsed,ExitCode",
                 "--noheader",
                 "--parsable2",
@@ -322,6 +329,7 @@ def refresh_sacct_batch(
     run_jobs: Sequence[tuple[str, str]],
     *,
     min_interval_seconds: float = 15.0,
+    site_config_path: str | None = None,
 ) -> None:
     """Refresh `_LAST_SACCT_QUERY` and `<run>/sacct.txt` for multiple active Slurm jobs in one `sacct` call."""
     if not run_jobs:
@@ -360,6 +368,7 @@ def refresh_sacct_batch(
                     sacct_bin,
                     "-j",
                     ",".join(chunk_ids),
+                    "--allocations",
                     "--format=JobIDRaw,State,Elapsed,ExitCode",
                     "--noheader",
                     "--parsable2",
@@ -401,7 +410,7 @@ def refresh_sacct_batch(
                     stamp,
                     dict(parsed) if parsed is not None else None,
                 )
-            if parsed is not None and job_lines and is_trusted_run_dir(out_dir):
+            if parsed is not None and job_lines and is_trusted_run_dir(out_dir, site_config_path=site_config_path):
                 try:
                     write_in_trusted_dir(out_dir, "sacct.txt", "\n".join(job_lines))
                 except Exception:
@@ -414,6 +423,7 @@ def _resolve_sacct_info(
     sacct_json_path: str | None = None,
     *,
     min_sacct_interval_seconds: float = 0.0,
+    site_config_path: str | None = None,
 ) -> tuple[dict[str, str] | None, bool, str | None]:
     """Resolve `(sacct_info, sacct_available, sacct_source)` from `--sacct-json`, live `sacct`, or `sacct.txt`."""
     if sacct_json_path is not None:
@@ -444,7 +454,7 @@ def _resolve_sacct_info(
         if live_info is not None:
             from .submit import is_trusted_run_dir, write_in_trusted_dir
 
-            if raw_out and is_trusted_run_dir(out_dir):
+            if raw_out and is_trusted_run_dir(out_dir, site_config_path=site_config_path):
                 try:
                     write_in_trusted_dir(out_dir, "sacct.txt", raw_out)
                 except Exception:
@@ -458,12 +468,51 @@ def _resolve_sacct_info(
     return None, sacct_bin_available, None
 
 
+def _local_exited_matches_pid(out_dir: str, pid: int) -> bool:
+    """Return True when the launch host's wrapper recorded that local *pid* is no longer running (`local-exited.txt`)."""
+    from .submit import read_local_launch_host
+
+    rec_host = read_local_launch_host(out_dir, pid)
+    if not rec_host:
+        return False
+    marker = os.path.join(out_dir, "local-exited.txt")
+    if not os.path.isfile(marker) or os.path.islink(marker):
+        return False
+    try:
+        st = os.lstat(marker)
+        if st.st_uid != os.getuid() or (st.st_mode & 0o022) != 0:
+            return False
+        with open(marker, encoding="utf-8") as fh:
+            first = fh.readline().strip()
+    except OSError:
+        return False
+    tokens = first.split()
+    return f"pid={int(pid)}" in tokens and f"host={rec_host}" in tokens
+
+
+def _resolve_local_pid_state(validated_out: str, local_pid: int) -> str:
+    """Determine `running` / `cancelled` / `cancel_requested` / `failed` for a detached `local.pid`."""
+    from .submit import inspect_local_process
+
+    in_container = os.environ.get("AIMIP_IMAGE_SHA", "native") not in ("", "native")
+    has_cancel_marker = os.path.isfile(os.path.join(validated_out, "cancel-requested.txt"))
+    if not in_container:
+        alive, _, _ = inspect_local_process(validated_out, local_pid)
+        if alive:
+            return "running"
+        return "cancelled" if has_cancel_marker else "failed"
+    if _local_exited_matches_pid(validated_out, local_pid):
+        return "cancelled" if has_cancel_marker else "failed"
+    return "cancel_requested" if has_cancel_marker else "running"
+
+
 def _get_spin_status(
     validated_out: str,
     spin_manifest_path: str,
     *,
     sacct_json_path: str | None = None,
     min_sacct_interval_seconds: float = 0.0,
+    site_config_path: str | None = None,
 ) -> dict[str, Any]:
     """Summarize status of a `<spin-dir>` created by `aimip ic spin`."""
     try:
@@ -480,6 +529,7 @@ def _get_spin_status(
         job_id,
         sacct_json_path=sacct_json_path,
         min_sacct_interval_seconds=min_sacct_interval_seconds,
+        site_config_path=site_config_path,
     )
     if job_id is None and sacct_info is not None and sacct_info.get("job_id"):
         try:
@@ -533,7 +583,10 @@ def _get_spin_status(
     elif sacct_info is not None and str(sacct_info.get("state") or "").strip():
         state = (sacct_info["state"].lower().split() or ["unknown"])[0]
         rc_out = None
-    elif completed_count > 0 or local_pid is not None:
+    elif local_pid is not None:
+        state = _resolve_local_pid_state(validated_out, local_pid)
+        rc_out = None
+    elif completed_count > 0:
         state = "running"
         rc_out = None
     else:
@@ -583,18 +636,25 @@ def get_run_status(
     *,
     sacct_json_path: str | None = None,
     min_sacct_interval_seconds: float = 0.0,
+    site_config_path: str | None = None,
 ) -> dict[str, Any]:
     """Read `<out>/aimip-manifest.json` (or `spin-manifest.json`), `sacct.txt`/`--sacct-json`/`sacct`, and artifacts."""
-    validated_out = validate_run_path(out_dir, label="run directory")
+    validated_out = validate_run_path(
+        out_dir, label="run directory", site_config_path=site_config_path
+    )
     if not os.path.isdir(validated_out):
         raise ValidationError(f"Run directory not found: {validated_out}")
 
     manifest_path = validate_run_path(
-        f"{validated_out}/aimip-manifest.json", label="aimip-manifest.json"
+        f"{validated_out}/aimip-manifest.json",
+        label="aimip-manifest.json",
+        site_config_path=site_config_path,
     )
     if not os.path.isfile(manifest_path):
         spin_manifest_path = validate_run_path(
-            f"{validated_out}/spin-manifest.json", label="spin-manifest.json"
+            f"{validated_out}/spin-manifest.json",
+            label="spin-manifest.json",
+            site_config_path=site_config_path,
         )
         if os.path.isfile(spin_manifest_path):
             return _get_spin_status(
@@ -602,6 +662,7 @@ def get_run_status(
                 spin_manifest_path,
                 sacct_json_path=sacct_json_path,
                 min_sacct_interval_seconds=min_sacct_interval_seconds,
+                site_config_path=site_config_path,
             )
         raise ConfigError(f"Run manifest not found: {manifest_path}")
 
@@ -625,6 +686,7 @@ def get_run_status(
             job_id,
             sacct_json_path=sacct_json_path,
             min_sacct_interval_seconds=min_sacct_interval_seconds,
+            site_config_path=site_config_path,
         )
     if job_id is None and sacct_info is not None and sacct_info.get("job_id"):
         try:
@@ -646,18 +708,9 @@ def get_run_status(
     elif sacct_info is not None and str(sacct_info.get("state") or "").strip():
         state = (sacct_info["state"].lower().split() or ["unknown"])[0]
     elif local_pid is not None:
-        from .submit import inspect_local_process
-
-        in_container = os.environ.get("AIMIP_IMAGE_SHA", "native") not in ("", "native")
-        has_cancel_marker = os.path.isfile(os.path.join(validated_out, "cancel-requested.txt"))
-        if not in_container:
-            alive, _, _ = inspect_local_process(validated_out, local_pid)
-            if alive:
-                state = "running"
-            else:
-                state = "cancelled" if has_cancel_marker else "failed"
-        else:
-            state = "cancel_requested" if has_cancel_marker else "running"
+        state = _resolve_local_pid_state(validated_out, local_pid)
+    elif manifest.get("started_utc"):
+        state = "running"
     else:
         state = "unknown"
 
@@ -687,7 +740,52 @@ def get_run_status(
         )
     }
 
-    return {
+    progress_info: dict[str, Any] | None = None
+    prog_file = os.path.join(validated_out, "emu-progress.json")
+    if os.path.isfile(prog_file) and not os.path.islink(prog_file):
+        artifacts["emu-progress.json"] = True
+        try:
+            with open(prog_file, encoding="utf-8") as pfh:
+                pdoc = json.load(pfh)
+            if (
+                isinstance(pdoc, dict)
+                and isinstance(pdoc.get("months_completed"), int)
+                and isinstance(pdoc.get("months_total"), int)
+            ):
+                mc = int(pdoc["months_completed"])
+                mw = int(pdoc.get("months_written", mc))
+                mt = int(pdoc["months_total"])
+                last_m = str(pdoc["last_month"]) if pdoc.get("last_month") else None
+                m_tot = int(pdoc.get("members_total", 1) or 1)
+                per_m = (
+                    [int(x) for x in pdoc["members_completed_months"]]
+                    if isinstance(pdoc.get("members_completed_months"), list)
+                    else []
+                )
+                if m_tot > 1 and per_m and len(set(per_m)) > 1:
+                    per_str = ", ".join(f"{c}/{mt}" for c in per_m)
+                    summary_txt = (
+                        f"{mc}/{mt} month(s) complete across all {m_tot} members "
+                        f"(per member: {per_str}"
+                        + (f", latest {last_m})" if last_m else ")")
+                    )
+                elif last_m and mw > 0:
+                    summary_txt = f"{mc}/{mt} month(s) written (through {last_m})"
+                else:
+                    summary_txt = f"{mc}/{mt} month(s) written"
+                progress_info = {
+                    "months_completed": mc,
+                    "months_written": mw,
+                    "months_total": mt,
+                    "last_month": last_m,
+                    "members_total": m_tot,
+                    "members_completed_months": per_m,
+                    "summary": summary_txt,
+                }
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            progress_info = None
+
+    status_out: dict[str, Any] = {
         "out_dir": validated_out,
         "model": reg.get("name", "unknown"),
         "forcing_set": fs_entry.get("name"),
@@ -712,6 +810,19 @@ def get_run_status(
         "members": manifest.get("members"),
         "artifacts": artifacts,
     }
+    if progress_info is not None:
+        status_out["progress"] = progress_info
+    return status_out
+
+
+def _safe_count_int(val: Any) -> int | None:
+    try:
+        fval = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not (fval == fval and abs(fval) != float("inf")):
+        return None
+    return int(fval)
 
 
 def _summarize_monthly_dataset(
@@ -863,15 +974,20 @@ def _summarize_monthly_dataset(
 
                 rows: list[dict[str, Any]] = []
                 for m_idx in range(n_months):
+                    c0 = (
+                        _safe_count_int(counts_arr[0, m_idx])
+                        if (counts_arr is not None and n_samples > 0)
+                        else None
+                    )
                     step_count = (
-                        int(counts_arr[0, m_idx])
+                        (c0 if c0 is not None and c0 >= 0 else 0)
                         if (counts_arr is not None and n_samples > 0)
                         else None
                     )
                     if n_samples == 0 or (
                         counts_arr is not None
                         and all(
-                            int(counts_arr[s_idx, m_idx]) <= 0
+                            (_safe_count_int(counts_arr[s_idx, m_idx]) or 0) <= 0
                             for s_idx in range(n_samples)
                         )
                     ):
@@ -883,7 +999,8 @@ def _summarize_monthly_dataset(
                         raw_slice = np.asarray(slice_da.values)
                         member_means = []
                         for s_idx in range(n_samples):
-                            if counts_arr is not None and int(counts_arr[s_idx, m_idx]) <= 0:
+                            c_mem = _safe_count_int(counts_arr[s_idx, m_idx]) if counts_arr is not None else 1
+                            if counts_arr is not None and (c_mem is None or c_mem <= 0):
                                 member_means.append(None)
                                 continue
                             field = np.asarray(raw_slice[s_idx], dtype=np.float64)
@@ -946,22 +1063,95 @@ def _file_cache_sig(path: str) -> tuple[str, int, int]:
     return (os.path.realpath(path), int(st.st_size), int(st.st_mtime_ns))
 
 
-def summarize_run(out_dir: str) -> dict[str, Any]:
+_YM_LABEL_RE = re.compile(r"^(\d{1,6})-(\d{2})$")
+
+
+def _month_label_sort_key(label: str, first_seen: int) -> tuple[int, int, int, int, str]:
+    m = _YM_LABEL_RE.match(label)
+    if m:
+        return (0, int(m.group(1)), int(m.group(2)), first_seen, label)
+    return (1, 0, 0, first_seen, label)
+
+
+def _align_summary_variables(
+    variables: dict[str, Any],
+    *,
+    default_n_samples: int,
+) -> tuple[dict[str, Any], int]:
+    """Align multi-realm variable series by `month` label across the chronological union of months."""
+    if not variables:
+        return {}, 0
+    seen_order: dict[str, int] = {}
+    for vmeta in variables.values():
+        for row in vmeta.get("series") or ():
+            mlbl = str(row.get("month") or "")
+            if mlbl not in seen_order:
+                seen_order[mlbl] = len(seen_order)
+    # Only align by label when every variable has unique month labels.
+    for vmeta in variables.values():
+        s_rows = vmeta.get("series") or ()
+        if len({str(r.get("month") or "") for r in s_rows}) != len(s_rows):
+            max_len = max((len(v.get("series") or ()) for v in variables.values()), default=0)
+            return variables, max_len
+
+    ordered_months = sorted(seen_order, key=lambda lbl: _month_label_sort_key(lbl, seen_order[lbl]))
+    aligned: dict[str, Any] = {}
+    for vname, vmeta in variables.items():
+        s_rows = list(vmeta.get("series") or ())
+        v_samples = (
+            len(s_rows[0]["members"])
+            if s_rows and isinstance(s_rows[0].get("members"), list)
+            else int(default_n_samples)
+        )
+        by_month = {str(r["month"]): r for r in s_rows}
+        new_rows: list[dict[str, Any]] = []
+        for idx, mlbl in enumerate(ordered_months):
+            existing = by_month.get(mlbl)
+            if existing is not None:
+                row_copy = dict(existing)
+                row_copy["month_index"] = idx
+                new_rows.append(row_copy)
+            else:
+                new_rows.append(
+                    {
+                        "month_index": idx,
+                        "month": mlbl,
+                        "counts": None,
+                        "ensemble_mean": None,
+                        "members": [None] * v_samples,
+                    }
+                )
+        v_copy = dict(vmeta)
+        v_copy["series"] = new_rows
+        aligned[vname] = v_copy
+    return aligned, len(ordered_months)
+
+
+def summarize_run(
+    out_dir: str,
+    *,
+    site_config_path: str | None = None,
+) -> dict[str, Any]:
     """Compute area-weighted (`cos(lat)`) global-mean monthly series for single-component or coupled runs.
 
     Caches validated summaries in memory keyed by canonical monthly NetCDF `(path, st_size, st_mtime_ns)`
     so repeated summary/plot queries do not re-read unchanged NetCDF files.
     """
-    validated_out = validate_run_path(out_dir, label="run directory")
+    validated_out = validate_run_path(
+        out_dir, label="run directory", site_config_path=site_config_path
+    )
     if not os.path.isdir(validated_out):
         raise ValidationError(f"Run directory not found: {validated_out}")
 
     manifest_model: str | None = None
+    mdoc: dict[str, Any] = {}
     manifest_file = os.path.join(validated_out, "aimip-manifest.json")
     if os.path.isfile(manifest_file) and not os.path.islink(manifest_file):
         try:
             with open(manifest_file, encoding="utf-8") as mfh:
-                mdoc = json.load(mfh)
+                loaded_mdoc = json.load(mfh)
+            if isinstance(loaded_mdoc, dict):
+                mdoc = loaded_mdoc
             reg_name = (mdoc.get("registry_entry") or {}).get("name") or mdoc.get("model")
             if isinstance(reg_name, str) and reg_name.strip():
                 manifest_model = reg_name.strip()
@@ -971,14 +1161,17 @@ def summarize_run(out_dir: str) -> dict[str, Any]:
     top_monthly = validate_run_path(
         f"{validated_out}/{MONTHLY_PREDICTIONS_FILENAME}",
         label=MONTHLY_PREDICTIONS_FILENAME,
+        site_config_path=site_config_path,
     )
     atmos_monthly = validate_run_path(
         f"{validated_out}/atmosphere/{MONTHLY_PREDICTIONS_FILENAME}",
         label=f"atmosphere/{MONTHLY_PREDICTIONS_FILENAME}",
+        site_config_path=site_config_path,
     )
     ocean_monthly = validate_run_path(
         f"{validated_out}/ocean/{MONTHLY_PREDICTIONS_FILENAME}",
         label=f"ocean/{MONTHLY_PREDICTIONS_FILENAME}",
+        site_config_path=site_config_path,
     )
 
     if os.path.isfile(top_monthly):
@@ -1040,12 +1233,16 @@ def summarize_run(out_dir: str) -> dict[str, Any]:
                 ocean_file_out = ocean_monthly
             except ConfigError:
                 ocean_file_out = None
+        variables, aligned_n_months = _align_summary_variables(
+            variables,
+            default_n_samples=int(primary["n_samples"]),
+        )
         res: dict[str, Any] = {
             "out_dir": validated_out,
             "monthly_file": atmos_monthly,
             "spatial_dims": primary["spatial_dims"],
             "n_samples": primary["n_samples"],
-            "n_months": primary["n_months"],
+            "n_months": aligned_n_months if variables else primary["n_months"],
             "variables": variables,
         }
         if manifest_model:
@@ -1093,6 +1290,68 @@ def summarize_run(out_dir: str) -> dict[str, Any]:
             while len(_SUMMARY_CACHE) > MAX_SUMMARY_CACHE_ENTRIES:
                 _SUMMARY_CACHE.popitem(last=False)
         return res_ocean
+
+    try:
+        snap = get_run_status(validated_out, min_sacct_interval_seconds=15.0)
+    except AimipError:
+        snap = {}
+
+    if snap and snap.get("finished") is None:
+        run_name = os.path.basename(validated_out.rstrip("/")) or validated_out
+        job_id = snap.get("slurm_job_id")
+        local_pid = snap.get("local_pid")
+        artifacts = snap.get("artifacts") if isinstance(snap.get("artifacts"), dict) else {}
+        raw_state = str(snap.get("state") or "unknown").strip()
+        base_state = (raw_state.split() or [""])[0].rstrip("+").upper()
+        if (
+            job_id is None
+            and local_pid is None
+            and (artifacts.get("job.sbatch") or os.path.isfile(os.path.join(validated_out, "plan.json")))
+        ):
+            raise ConfigError(
+                f"Run {run_name!r} is prepared and has not been started yet "
+                f"(monthly output file not found: {top_monthly}); start it with: aimip submit {run_name}",
+                next_command=f"aimip submit {run_name}",
+            )
+        if base_state in {"PENDING", "RUNNING", "CONFIGURING", "COMPLETING", "STAGE_OUT", "RESIZING", "REQUEUED"} or (
+            job_id is not None and base_state == "UNKNOWN"
+        ):
+            disp = "submitted" if base_state == "UNKNOWN" else raw_state
+            job_desc = (
+                f" (Slurm job {job_id})"
+                if job_id is not None
+                else (f" (local PID {local_pid})" if local_pid is not None else "")
+            )
+            raise ConfigError(
+                f"Run {run_name!r} is still {disp}{job_desc} "
+                f"(monthly output file not found yet: {top_monthly}); wait for completion with: aimip watch {run_name}",
+                next_command=f"aimip watch {run_name}",
+            )
+
+    res_block = mdoc.get("result") if isinstance(mdoc, dict) and isinstance(mdoc.get("result"), dict) else None
+    if res_block is None:
+        emu_res_file = os.path.join(validated_out, "emu-result.json")
+        if os.path.isfile(emu_res_file) and not os.path.islink(emu_res_file):
+            try:
+                with open(emu_res_file, encoding="utf-8") as efh:
+                    loaded_eres = json.load(efh)
+                if isinstance(loaded_eres, dict):
+                    res_block = loaded_eres
+            except (OSError, json.JSONDecodeError):
+                res_block = None
+    if isinstance(res_block, dict) and not res_block.get("unstable_from") and mdoc.get("rc", 0) == 0:
+        mw = res_block.get("months_written")
+        zero_months = (
+            (isinstance(mw, dict) and bool(mw) and sum(int(v) for v in mw.values()) == 0)
+            or (isinstance(mw, int) and not isinstance(mw, bool) and mw == 0)
+        )
+        if zero_months:
+            run_name = os.path.basename(validated_out.rstrip("/")) or validated_out
+            model_tag = f" ({manifest_model})" if manifest_model else ""
+            raise ConfigError(
+                f"Run {run_name!r}{model_tag} completed with 0 complete calendar months produced "
+                "(no monthly NetCDF file was written; increase --steps / --length to cover at least one full calendar month)."
+            )
 
     raise ConfigError(
         f"Monthly output file not found: {top_monthly} (or coupled/ocean {atmos_monthly}, {ocean_monthly}; "

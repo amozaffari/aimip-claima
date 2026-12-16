@@ -32,6 +32,7 @@ def _isolate_aimip_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "AIMIP_PLAYGROUND",
         "AIMIP_DATA",
         "AIMIP_SITE_CONFIG",
+        "AIMIP_TRAIN_SITE_CONFIG",
         "AIMIP_DEFAULT_OUT_ROOT",
         "AIMIP_STATE",
         "AIMIP_TTY_PATH",
@@ -46,6 +47,7 @@ def _isolate_aimip_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "AIMIP_EMU_PYTHON",
         "AIMIP_CAMULATOR_PYTHON",
         "AIMIP_SDYFF_PYTHON",
+        "AIMIP_CONTAINER_OPT_ROOT",
         "AIMIP_ARCHES_URL",
         "AIMIP_ARCHES_CODE",
         "AIMIP_CAMULATOR_URL",
@@ -54,6 +56,11 @@ def _isolate_aimip_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "AIMIP_SDYFF_CODE",
         "AIMIP_ZENODO_MIRROR",
         "AIMIP_SAMUDRA_OSN_ROOT",
+        "AIMIP_CUDA_ARCH_LIST",
+        "AIMIP_VARIANT_FILE",
+        "AIMIP_HOST_GPU_STATUS",
+        "AIMIP_HOST_GPU_LINE",
+        "AIMIP_HOST_GPU_CAP",
     ):
         monkeypatch.delenv(key, raising=False)
 

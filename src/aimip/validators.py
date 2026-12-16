@@ -15,7 +15,7 @@ import re
 import stat
 from collections.abc import Sequence
 
-from .errors import ValidationError
+from .errors import ConfigError, ValidationError
 
 # Matches `container/aimip-wrapper.in` safe_path(): absolute path, only [A-Za-z0-9._/+-], no `..`.
 _SAFE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/+-]+$")
@@ -46,7 +46,7 @@ _ISO_DATETIME_RE = re.compile(
     r"(?:T(?P<hour>\d{2}):(?P<minute>\d{2}):(?P<second>\d{2}))?$"
 )
 _SLURM_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.+:-]+$")
-_SLURM_MEM_RE = re.compile(r"^[1-9]\d{0,7}[KMGTP]?$")
+_SLURM_MEM_RE = re.compile(r"^(?:0|[1-9]\d{0,7}[KMGTP]?)$")
 _SLURM_TIME_RE = re.compile(
     r"^(?:(?:\d{1,2}-)?\d{1,3}:[0-5]\d:[0-5]\d|[1-9]\d{0,4})$"
 )
@@ -93,9 +93,14 @@ def validate_safe_path(value: str, label: str = "path") -> str:
     if not _SAFE_PATH_RE.match(value):
         bad = sorted({ch for ch in value if not re.match(r"[A-Za-z0-9._/+-]", ch)})
         shown = ", ".join(repr(c) for c in bad)
+        at_hint = (
+            "; pass --run-root <scratch-path> if $HOME or $USER contains '@'"
+            if "@" in bad
+            else ""
+        )
         raise ValidationError(
             f"Invalid {label} {value!r}: contains forbidden character(s): {shown} "
-            "(allowed: A-Z, a-z, 0-9, '.', '_', '/', '+', '-')."
+            f"(allowed: A-Z, a-z, 0-9, '.', '_', '/', '+', '-'{at_hint})."
         )
 
     normalized = os.path.normpath(value)
@@ -141,7 +146,7 @@ def _path_under_root(normalized: str, root: str, *, disallow_exact: bool = False
     return normalized.startswith(root) and len(normalized) > len(root)
 
 
-def get_allowed_run_roots() -> tuple[str, ...]:
+def get_allowed_run_roots(*, site_config_path: str | None = None) -> tuple[str, ...]:
     """Return active writable output/run directory prefixes.
 
     When `$AIMIP_HOME` is set (installed launcher mode), writable roots
@@ -172,7 +177,7 @@ def get_allowed_run_roots() -> tuple[str, ...]:
     try:
         from .site_config import expand_run_root_template, load_site_config, resolve_site_config_path
 
-        cfg_path, _ = resolve_site_config_path(None, require_target=False)
+        cfg_path, _ = resolve_site_config_path(site_config_path, require_target=False)
         if cfg_path is not None and os.path.isfile(cfg_path):
             site_cfg = load_site_config(cfg_path)
             expanded_rr = expand_run_root_template(site_cfg.run_root)
@@ -186,7 +191,7 @@ def get_allowed_run_roots() -> tuple[str, ...]:
     return tuple(roots)
 
 
-def get_readonly_mount_roots() -> tuple[str, ...]:
+def get_readonly_mount_roots(*, site_config_path: str | None = None) -> tuple[str, ...]:
     """Return read-only container mount prefixes (`AIMIP_HOME`, `AIMIP_PLAYGROUND`, `AIMIP_DATA`, `AIMIP_EXTRA_RO_BINDS`)."""
     ro_roots: list[str] = []
     for env_key in ("AIMIP_HOME", "AIMIP_PLAYGROUND", "AIMIP_DATA"):
@@ -203,7 +208,7 @@ def get_readonly_mount_roots() -> tuple[str, ...]:
     try:
         from .site_config import load_site_config, resolve_site_config_path
 
-        cfg_path, _ = resolve_site_config_path(None, require_target=False)
+        cfg_path, _ = resolve_site_config_path(site_config_path, require_target=False)
         if cfg_path is not None and os.path.isfile(cfg_path):
             site_cfg = load_site_config(cfg_path)
             for bind_root in getattr(site_cfg, "extra_ro_binds", ()):
@@ -211,18 +216,29 @@ def get_readonly_mount_roots() -> tuple[str, ...]:
     except Exception:
         pass
 
+    try:
+        from .train_site import load_train_site, resolve_train_site_path
+
+        ts_path = resolve_train_site_path(None)
+        if ts_path is not None and os.path.isfile(ts_path):
+            _, ts_doc = load_train_site(ts_path)
+            for bind_root in (ts_doc.get("container") or {}).get("extra_binds") or ():
+                _append_candidate_run_root(ro_roots, bind_root, forbid_exact=("/",))
+    except Exception:
+        pass
+
     return tuple(ro_roots)
 
 
-def get_visible_input_roots() -> tuple[str, ...]:
+def get_visible_input_roots(*, site_config_path: str | None = None) -> tuple[str, ...]:
     """Return roots visible at job (`exec-fme`) time.
 
     Allowed input roots are the union of writable run roots (`AIMIP_DEFAULT_OUT_ROOT`,
     `AIMIP_RUN_ROOTS`, `site.json` run roots) and read-only container binds (`AIMIP_HOME`,
     `AIMIP_PLAYGROUND`, `AIMIP_DATA`, `AIMIP_EXTRA_RO_BINDS`).
     """
-    combined: list[str] = list(get_allowed_run_roots())
-    for ro in get_readonly_mount_roots():
+    combined: list[str] = list(get_allowed_run_roots(site_config_path=site_config_path))
+    for ro in get_readonly_mount_roots(site_config_path=site_config_path):
         if ro not in combined:
             combined.append(ro)
     return tuple(combined)
@@ -303,11 +319,16 @@ def _resolve_candidate_realpath(normalized: str, *, label: str) -> str:
     return real_candidate
 
 
-def validate_run_path(value: str, label: str = "run directory") -> str:
+def validate_run_path(
+    value: str,
+    label: str = "run directory",
+    *,
+    site_config_path: str | None = None,
+) -> str:
     """Validate a writable output/run path and require its resolved path to reside under a writable run root."""
     normalized = validate_safe_path(value, label=label)
-    allowed_roots = get_allowed_run_roots()
-    ro_roots = get_readonly_mount_roots()
+    allowed_roots = get_allowed_run_roots(site_config_path=site_config_path)
+    ro_roots = get_readonly_mount_roots(site_config_path=site_config_path)
 
     if not allowed_roots:
         raise ValidationError(
@@ -390,7 +411,94 @@ def validate_run_path(value: str, label: str = "run directory") -> str:
     return normalized
 
 
-def validate_visible_input_path(value: str, label: str = "input path") -> str:
+def validate_replaceable_run_dir(
+    target_dir: str,
+    backup_dir: str | None = None,
+    *,
+    label: str = "run directory",
+    site_config_path: str | None = None,
+) -> str:
+    """Require *target_dir* (and optional *backup_dir*) to reside strictly inside the same writable run root.
+
+    Refuses configured run roots themselves (`disallow_exact=True` on all roots) and verifies both
+    physical (`realpath`) paths lie strictly beneath the same writable non-readonly run root.
+    """
+    normalized = validate_run_path(target_dir, label=label, site_config_path=site_config_path)
+    allowed_roots = get_allowed_run_roots(site_config_path=site_config_path)
+    ro_roots = get_readonly_mount_roots(site_config_path=site_config_path)
+    resolved_allowed = _resolve_configured_roots(
+        allowed_roots, check_forbidden_prefixes=True
+    )
+    resolved_ro = _resolve_configured_roots(
+        ro_roots, check_forbidden_prefixes=False
+    )
+    real_target = _resolve_candidate_realpath(normalized, label=label)
+    norm_slash = normalized.rstrip("/") + "/"
+    real_target_slash = real_target.rstrip("/") + "/"
+
+    all_exact_roots = (
+        {r.rstrip("/") + "/" for r in (*allowed_roots, *ro_roots)}
+        | {e.real_root for e in (*resolved_allowed, *resolved_ro)}
+    )
+    if norm_slash in all_exact_roots or real_target_slash in all_exact_roots:
+        raise ConfigError(
+            f"Refusing --replace on {normalized}: target is a configured run root itself; "
+            f"choose a run subdirectory inside {normalized}.",
+            field=label,
+        )
+
+    strict_writable = [
+        entry
+        for entry in resolved_allowed
+        if _path_under_root(real_target, entry.real_root, disallow_exact=True)
+        and not any(
+            _path_under_root(real_target, ro.real_root, disallow_exact=False)
+            and len(ro.real_root) >= len(entry.real_root)
+            for ro in resolved_ro
+        )
+    ]
+    if not strict_writable:
+        raise ConfigError(
+            f"Refusing --replace on {normalized}: target must reside strictly inside a writable run root.",
+            field=label,
+        )
+
+    best_w = max(strict_writable, key=lambda e: len(e.real_root))
+
+    if backup_dir is not None:
+        norm_backup = validate_safe_path(
+            backup_dir, label=f"{label} replacement backup"
+        )
+        real_backup = _resolve_candidate_realpath(
+            norm_backup, label=f"{label} replacement backup"
+        )
+        real_backup_slash = real_backup.rstrip("/") + "/"
+        if (
+            real_backup == real_target
+            or os.path.dirname(real_backup) != os.path.dirname(real_target)
+            or real_backup_slash in all_exact_roots
+            or not _path_under_root(real_backup, best_w.real_root, disallow_exact=True)
+            or any(
+                _path_under_root(real_backup, ro.real_root, disallow_exact=False)
+                and len(ro.real_root) >= len(best_w.real_root)
+                for ro in resolved_ro
+            )
+        ):
+            raise ConfigError(
+                f"Refusing --replace on {normalized}: replacement destination {norm_backup} "
+                f"escapes writable run root {best_w.display_root.rstrip('/')}.",
+                field=label,
+            )
+
+    return normalized
+
+
+def validate_visible_input_path(
+    value: str,
+    label: str = "input path",
+    *,
+    site_config_path: str | None = None,
+) -> str:
     """Validate an input file path (`--ic`, `--lora`, `lora scale` input) for job-time visibility.
 
     Refuses paths whose resolved ancestor/target location lies outside the roots visible during
@@ -398,7 +506,7 @@ def validate_visible_input_path(value: str, label: str = "input path") -> str:
     `AIMIP_DATA`, and each root in `AIMIP_EXTRA_RO_BINDS`.
     """
     normalized = validate_safe_path(value, label=label)
-    visible_roots = get_visible_input_roots()
+    visible_roots = get_visible_input_roots(site_config_path=site_config_path)
     if not visible_roots:
         raise ValidationError(
             f"Invalid {label} {normalized!r}: no container-visible roots are configured "
@@ -598,10 +706,10 @@ def validate_slurm_token(value: str, label: str) -> str:
 
 
 def validate_slurm_mem(value: str) -> str:
-    """Validate SLURM --mem specification such as '64G' or '65536M'."""
+    """Validate SLURM --mem specification such as '64G', '65536M', or '0' (whole-node memory)."""
     if not isinstance(value, str) or not _SLURM_MEM_RE.match(value):
         raise ValidationError(
-            f"Invalid SLURM --mem {value!r}: expected format like '64G' or '65536M'."
+            f"Invalid SLURM --mem {value!r}: expected format like '64G', '65536M', or '0'."
         )
     return value
 

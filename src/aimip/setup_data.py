@@ -1077,6 +1077,42 @@ def _atomic_stage_file(src_path: str, dst_path: str) -> None:
                 pass
 
 
+_OFFLINE_NETWORK_TOKENS: tuple[str, ...] = (
+    "offline",
+    "localentrynotfound",
+    "name or service not known",
+    "temporary failure in name resolution",
+    "nodename nor servname",
+    "getaddrinfo failed",
+    "connection refused",
+    "connection reset",
+    "network is unreachable",
+    "no route to host",
+    "max retries exceeded",
+    "connecttimeout",
+    "readtimeout",
+    "timed out",
+)
+
+_OFFLINE_DOWNLOAD_HINT = (
+    " (if this node has no internet access, run 'aimip fetch' on a login node, or prepare an "
+    "offline bundle with 'aimip bundle' and pass '--no-fetch' — see docs/installation.md#clusters-without-internet-for-example-marenostrum-5)"
+)
+
+
+def _offline_download_hint(exc: BaseException) -> str:
+    if isinstance(exc, urllib.error.HTTPError):
+        return ""
+    if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)):
+        return _OFFLINE_DOWNLOAD_HINT
+    combined = f"{type(exc).__name__}: {exc}".lower()
+    if exc.__cause__ is not None:
+        combined += f" {type(exc.__cause__).__name__}: {exc.__cause__}".lower()
+    if any(tok in combined for tok in _OFFLINE_NETWORK_TOKENS):
+        return _OFFLINE_DOWNLOAD_HINT
+    return ""
+
+
 def download_hf_artifact(
     *,
     repo: str,
@@ -1121,7 +1157,7 @@ def download_hf_artifact(
         )
     except Exception as exc:  # noqa: BLE001
         raise ConfigError(
-            f"Failed to download {repo}/{path_in_repo} (revision={revision}): {exc}"
+            f"Failed to download {repo}/{path_in_repo} (revision={revision}): {exc}{_offline_download_hint(exc)}"
         ) from exc
 
     _atomic_stage_file(cached_blob, validated_dst)
@@ -1193,18 +1229,26 @@ def download_zenodo_artifact(
             ) from exc
     except OSError as exc:
         raise ConfigError(
-            f"Failed to download Zenodo {record}/{filename} from {url}: {exc}"
+            f"Failed to download Zenodo {record}/{filename} from {url}: {exc}{_offline_download_hint(exc)}"
         ) from exc
 
     if expected_size is not None:
         got_size = os.path.getsize(part_path)
         if got_size != expected_size:
+            try:
+                os.unlink(part_path)
+            except OSError:
+                pass
             raise ValidationError(
                 f"Zenodo download {filename} size mismatch: expected {expected_size}, got {got_size}."
             )
     if expected_md5 and expected_md5 != MD5_TBD:
         got_md5 = md5_file(part_path)
         if got_md5.lower() != expected_md5.lower():
+            try:
+                os.unlink(part_path)
+            except OSError:
+                pass
             raise ValidationError(
                 f"Zenodo download {filename} MD5 mismatch: expected {expected_md5.lower()}, got {got_md5}."
             )
@@ -1523,7 +1567,8 @@ def ensure_arches_code(
 
     code_parent = os.path.dirname(target_dir) or "/"
     os.makedirs(code_parent, exist_ok=True)
-    tmp_archive = os.path.join(code_parent, f".arches_{ARCHES_COMMIT[:12]}_{uuid.uuid4().hex}.tar.gz")
+    tmp_archive = os.path.join(code_parent, f".arches_{ARCHES_COMMIT[:12]}.tar.gz")
+    part_archive = f"{tmp_archive}.part"
     try:
         if archive_url.startswith("file://"):
             local_src = validate_safe_path(
@@ -1533,29 +1578,23 @@ def ensure_arches_code(
                 raise ConfigError(f"ArchesClimate-SSP local archive not found: {local_src}")
             shutil.copyfile(local_src, tmp_archive)
         else:
-            req = urllib.request.Request(
-                archive_url, headers={"User-Agent": f"aimip-setup/{__version__}"}
-            )  # noqa: S310 - pinned HTTPS GitHub archive URL
-            try:
-                with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:  # noqa: S310
-                    with open(tmp_archive, "wb") as out_fh:
-                        while True:
-                            chunk = resp.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            out_fh.write(chunk)
-            except urllib.error.HTTPError as exc:
-                raise ConfigError(
-                    f"Failed to download ArchesClimate-SSP archive from {archive_url}: HTTP {exc.code}"
-                ) from exc
-            except OSError as exc:
-                raise ConfigError(
-                    f"Failed to download ArchesClimate-SSP archive from {archive_url}: {exc}"
-                ) from exc
+            download_url_artifact(
+                url=archive_url,
+                dst_path=tmp_archive,
+                expected_size=ARCHES_ARCHIVE_SIZE,
+                timeout_seconds=timeout_seconds,
+            )
 
         res = extract_and_verify_arches_archive(tmp_archive, target_dir)
         res["downloaded"] = True
         return res
+    except ValidationError:
+        if os.path.exists(part_archive):
+            try:
+                os.unlink(part_archive)
+            except OSError:
+                pass
+        raise
     finally:
         if os.path.exists(tmp_archive):
             try:
@@ -1618,11 +1657,15 @@ def download_url_artifact(
         else:
             raise ConfigError(f"Failed to download {fname} from {url}: HTTP {exc.code}") from exc
     except OSError as exc:
-        raise ConfigError(f"Failed to download {fname} from {url}: {exc}") from exc
+        raise ConfigError(f"Failed to download {fname} from {url}: {exc}{_offline_download_hint(exc)}") from exc
 
     if expected_size is not None:
         got_size = os.path.getsize(part_path)
         if got_size != expected_size:
+            try:
+                os.unlink(part_path)
+            except OSError:
+                pass
             raise ValidationError(
                 f"Download {fname} size mismatch: expected {expected_size}, got {got_size}."
             )
@@ -1709,8 +1752,9 @@ def ensure_md15_code_and_weights(
     code_parent = os.path.dirname(code_target) or "/"
     os.makedirs(code_parent, exist_ok=True)
     tmp_archive = os.path.join(
-        code_parent, f".md15_{_md15_mod.MD15_COMMIT[:12]}_{uuid.uuid4().hex}.tar.gz"
+        code_parent, f".md15_{_md15_mod.MD15_COMMIT[:12]}.tar.gz"
     )
+    part_archive = f"{tmp_archive}.part"
     try:
         download_url_artifact(
             url=eff_url,
@@ -1729,6 +1773,13 @@ def ensure_md15_code_and_weights(
         )
         res["downloaded"] = True
         return res
+    except ValidationError:
+        if os.path.exists(part_archive):
+            try:
+                os.unlink(part_archive)
+            except OSError:
+                pass
+        raise
     finally:
         if os.path.exists(tmp_archive):
             try:
@@ -1802,8 +1853,9 @@ def ensure_camulator_code(
     os.makedirs(code_parent, exist_ok=True)
     tmp_archive = os.path.join(
         code_parent,
-        f".camulator_{_camulator_mod.CAMULATOR_CODE_COMMIT[:12]}_{uuid.uuid4().hex}.tar.gz",
+        f".camulator_{_camulator_mod.CAMULATOR_CODE_COMMIT[:12]}.tar.gz",
     )
+    part_archive = f"{tmp_archive}.part"
     try:
         download_url_artifact(
             url=eff_url,
@@ -1821,6 +1873,13 @@ def ensure_camulator_code(
         )
         res["downloaded"] = True
         return res
+    except ValidationError:
+        if os.path.exists(part_archive):
+            try:
+                os.unlink(part_archive)
+            except OSError:
+                pass
+        raise
     finally:
         if os.path.exists(tmp_archive):
             try:
@@ -1894,8 +1953,9 @@ def ensure_sdyff_code(
     os.makedirs(code_parent, exist_ok=True)
     tmp_archive = os.path.join(
         code_parent,
-        f".sdyff_{_sdyff_mod.SDYFF_CODE_COMMIT[:12]}_{uuid.uuid4().hex}.tar.gz",
+        f".sdyff_{_sdyff_mod.SDYFF_CODE_COMMIT[:12]}.tar.gz",
     )
+    part_archive = f"{tmp_archive}.part"
     try:
         download_url_artifact(
             url=eff_url,
@@ -1913,6 +1973,13 @@ def ensure_sdyff_code(
         )
         res["downloaded"] = True
         return res
+    except ValidationError:
+        if os.path.exists(part_archive):
+            try:
+                os.unlink(part_archive)
+            except OSError:
+                pass
+        raise
     finally:
         if os.path.exists(tmp_archive):
             try:
@@ -1954,7 +2021,27 @@ def ensure_camulator_selected_assets(
     hf_dl = hf_downloader or download_hf_artifact
 
     out: dict[str, dict[str, Any]] = {}
-    for key, rel_path in (("ic", ic_rel), ("forcing", forcing_rel)):
+    cam_pairs = (("ic", ic_rel), ("forcing", forcing_rel))
+    if progress_stream is not None and auto_fetch:
+        cam_missing_bytes = 0
+        cam_present_bytes = 0
+        cam_missing_cnt = 0
+        for _k, rp in cam_pairs:
+            le_c = lock_files.get(rp)
+            sz_c = le_c.get("size") if isinstance(le_c, Mapping) and isinstance(le_c.get("size"), int) else 0
+            if isinstance(le_c, Mapping) and _file_matches_lock_quiet(validated_dest, rp, le_c):
+                cam_present_bytes += sz_c
+            else:
+                cam_missing_cnt += 1
+                cam_missing_bytes += sz_c
+        if cam_missing_cnt > 0:
+            print(
+                f"aimip fetch: [camulator] will download {cam_missing_cnt} files, "
+                f"{cam_missing_bytes / (1024 ** 3):.2f} GiB ({cam_present_bytes / (1024 ** 3):.2f} GiB already present)",
+                file=progress_stream,
+                flush=True,
+            )
+    for key, rel_path in cam_pairs:
         lock_entry = lock_files.get(rel_path)
         if not isinstance(lock_entry, Mapping):
             raise ValidationError(
@@ -1969,7 +2056,7 @@ def ensure_camulator_selected_assets(
         if not auto_fetch:
             raise ConfigError(
                 f"CAMulator on-demand asset {rel_path} is not yet staged under {validated_dest}; "
-                "re-run without `--no-auto-fetch` so aimip can download and lock-verify it."
+                "re-run without `--no-fetch` so aimip can download and lock-verify it."
             )
 
         with _exclusive_fetch_lock(validated_dest, progress_stream=progress_stream):
@@ -2694,34 +2781,134 @@ def _run_setup_impl(
         skipped_download_count = 0
 
         if progress_stream is not None:
-            pending_downloads: list[tuple[str, int | None]] = []
+            from . import camulator as _camulator_mod
+            from . import md15 as _md15_mod
+            from . import sdyff as _sdyff_mod
+
+            step1_pending: list[tuple[str, int | None]] = []
+            archive_pending: list[tuple[str, int | None]] = []
             present_sources = 0
+            present_bytes = 0
             for rel_p, sp in catalog.items():
-                if not (set(sp.models_needed) & wanted) or sp.source_kind not in ("hf", "zenodo"):
+                if not (set(sp.models_needed) & wanted) or sp.source_kind not in ("hf", "zenodo", "url"):
                     continue
                 le = lock_files.get(rel_p)
+                sz = le.get("size") if isinstance(le, Mapping) and isinstance(le.get("size"), int) else None
                 if isinstance(le, Mapping) and _file_matches_lock_quiet(resolved_dest, rel_p, le):
                     present_sources += 1
+                    if isinstance(sz, int):
+                        present_bytes += sz
                 else:
-                    sz = le.get("size") if isinstance(le, Mapping) and isinstance(le.get("size"), int) else None
-                    pending_downloads.append((rel_p, sz))
-            known_total = sum(sz for _, sz in pending_downloads if isinstance(sz, int))
+                    step1_pending.append((rel_p, sz))
+
+            if "md-1.5" in wanted:
+                md_three_ok = all(
+                    os.path.isfile(os.path.join(resolved_dest, rp))
+                    and not os.path.islink(os.path.join(resolved_dest, rp))
+                    and sha256_file(os.path.join(resolved_dest, rp)).lower() == ws.lower()
+                    for rp, ws in (
+                        (_md15_mod.MD15_CONFIG_REL_PATH, _md15_mod.MD15_CONFIG_SHA256),
+                        (_md15_mod.MD15_WEIGHTS_REL_PATH, _md15_mod.MD15_WEIGHTS_SHA256),
+                        (_md15_mod.MD15_STATS_REL_PATH, _md15_mod.MD15_STATS_SHA256),
+                    )
+                )
+                md_ovr = (os.environ.get("AIMIP_MD15_CODE") or "").strip()
+                md_staged = False
+                if md_three_ok and md_ovr:
+                    md_staged = os.path.isdir(md_ovr) and not os.path.islink(md_ovr)
+                elif md_three_ok:
+                    try:
+                        _md15_mod.verify_md15_code_dir(resolved_dest)
+                        md_staged = True
+                    except ValidationError:
+                        md_staged = False
+                if md_staged:
+                    present_sources += 1
+                    present_bytes += _md15_mod.MD15_GITHUB_ARCHIVE_SIZE
+                else:
+                    archive_pending.append(
+                        (_md15_mod.MD15_CODE_REL_DIR, _md15_mod.MD15_GITHUB_ARCHIVE_SIZE)
+                    )
+
+            if "archesclimate-ssp" in wanted:
+                ar_staged = False
+                ar_dir = os.path.join(resolved_dest, ARCHES_CODE_REL_DIR)
+                if os.path.isdir(ar_dir) and not os.path.islink(ar_dir):
+                    try:
+                        verify_arches_code_dir(resolved_dest)
+                        ar_staged = True
+                    except ValidationError:
+                        ar_staged = False
+                if ar_staged:
+                    present_sources += 1
+                    present_bytes += ARCHES_ARCHIVE_SIZE
+                else:
+                    archive_pending.append((ARCHES_CODE_REL_DIR, ARCHES_ARCHIVE_SIZE))
+
+            if "camulator" in wanted and not (os.environ.get("AIMIP_CAMULATOR_CODE") or "").strip():
+                cam_staged = False
+                cam_dir = os.path.join(resolved_dest, _camulator_mod.CAMULATOR_CODE_REL_DIR)
+                if os.path.isdir(cam_dir) and not os.path.islink(cam_dir):
+                    try:
+                        _camulator_mod.verify_camulator_code_dir(resolved_dest)
+                        cam_staged = True
+                    except ValidationError:
+                        cam_staged = False
+                if cam_staged:
+                    present_sources += 1
+                    present_bytes += _camulator_mod.CAMULATOR_GITHUB_ARCHIVE_SIZE
+                else:
+                    archive_pending.append(
+                        (_camulator_mod.CAMULATOR_CODE_REL_DIR, _camulator_mod.CAMULATOR_GITHUB_ARCHIVE_SIZE)
+                    )
+
+            if "spherical-dyffusion" in wanted and not (os.environ.get("AIMIP_SDYFF_CODE") or "").strip():
+                sd_staged = False
+                sd_dir = os.path.join(resolved_dest, _sdyff_mod.SDYFF_CODE_REL_DIR)
+                if os.path.isdir(sd_dir) and not os.path.islink(sd_dir):
+                    try:
+                        _sdyff_mod.verify_sdyff_code_dir(resolved_dest)
+                        sd_staged = True
+                    except ValidationError:
+                        sd_staged = False
+                if sd_staged:
+                    present_sources += 1
+                    present_bytes += _sdyff_mod.SDYFF_GITHUB_ARCHIVE_SIZE
+                else:
+                    archive_pending.append(
+                        (_sdyff_mod.SDYFF_CODE_REL_DIR, _sdyff_mod.SDYFF_GITHUB_ARCHIVE_SIZE)
+                    )
+
+            all_pending = step1_pending + archive_pending
+            known_total = sum(sz for _, sz in all_pending if isinstance(sz, int))
+            unknown_sz_count = sum(1 for _, sz in all_pending if not isinstance(sz, int))
+            unknown_clause = (
+                f", size unknown for {unknown_sz_count} file(s)"
+                if unknown_sz_count > 0
+                else ""
+            )
+            missing_gib = known_total / (1024 ** 3)
+            present_gib = present_bytes / (1024 ** 3)
             models_label = ", ".join(selected)
-            if pending_downloads:
+            if all_pending:
                 print(
-                    f"aimip fetch: [{models_label}] downloading {len(pending_downloads)} missing file(s) "
+                    f"aimip fetch: [{models_label}] will download {len(all_pending)} files, "
+                    f"{missing_gib:.2f} GiB{unknown_clause} ({present_gib:.2f} GiB already present); "
+                    f"downloading {len(all_pending)} missing file(s) "
                     f"({_format_bytes(known_total)}, {known_total} B) into {resolved_dest}...",
                     file=progress_stream,
                     flush=True,
                 )
             else:
                 print(
-                    f"aimip fetch: [{models_label}] all {present_sources} source file(s) already staged "
+                    f"aimip fetch: [{models_label}] will download 0 files, "
+                    f"0.00 GiB ({present_gib:.2f} GiB already present); "
+                    f"all {present_sources} source file(s) already staged "
                     f"in {resolved_dest}; verifying against lock...",
                     file=progress_stream,
                     flush=True,
                 )
-            pending_total_count = len(pending_downloads)
+            pending_total_count = len(step1_pending)
         else:
             pending_total_count = 0
 
@@ -3234,10 +3421,12 @@ def _run_setup_impl(
                 lines.append(
                     f"Failed model(s) were excluded from {registry_out} (0 models newly verified)."
                 )
+            failed_csv = ",".join(failed_models.keys())
             lines.append(
-                "Remediation: re-run with `--force-rebuild`, or if running on a non-x86_64/non-locked "
-                "libm/netCDF4 platform (e.g. experimental aarch64/arm64), pass `--accept-derived` "
-                "to record non-locked derived netCDF checksums in `<dest>/derived-overrides.json`."
+                f"Remediation: run `aimip fetch -m {failed_csv} --force-rebuild`, or if running on a "
+                "non-x86_64/non-locked libm/netCDF4 platform (e.g. experimental aarch64/arm64), run "
+                f"`aimip fetch -m {failed_csv} --accept-derived` to record non-locked derived netCDF "
+                "checksums in `<dest>/derived-overrides.json`."
             )
             raise ValidationError("\n".join(lines))
 

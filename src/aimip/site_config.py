@@ -14,13 +14,15 @@ Matches the installer contract (`install/install-container.sh`, `install/install
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import dataclasses
 import getpass
 import json
 import os
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 from .errors import ConfigError, ValidationError
@@ -90,20 +92,26 @@ class SiteConfig:
     account: str = "CHANGE_ME"
     gres: str = "gpu:a100_80:1"
     cpus_per_task: int = 32
-    # Empty (or "none" in site.json/CLI): no `--mem` line. MN5 refuses jobs that set --mem; it gives memory per
-    # core (8 GB per core on ACC nodes), so --cpus-per-task sets the memory there.
     mem: str = "64G"
     max_time: str = "12:00:00"
     run_root: str = "/scratch/${U1}/${USER}/aimip-runs"
     extra_ro_binds: tuple[str, ...] = ("/work",)
     allowed_run_roots: tuple[str, ...] = ()
     gpu_check: str = "nvidia-smi"
-    # MN5 (BSC MareNostrum 5): jobs are placed by QOS (`#SBATCH --qos=acc_ehpc`), not by partition. Empty: no
-    # `--qos` line, as before.
+    gpu_model: str = ""
     qos: str = ""
-    # MN5: root-owned group directories (drwxrws---) that may sit above a run directory; see
-    # `submit.trusted_group_parents` for why. Empty: the strict ancestry rule applies everywhere, as before.
-    trusted_group_parents: tuple[str, ...] = ()
+    constraint: str = ""
+    hint: str = "nomultithread"
+    gpus_per_node: str = ""
+    gpus: str = ""
+    allow_group_parents: bool = False
+    trusted_group_parents: tuple[str, ...] = ()  # MN5; absolute ancestor dirs the submit gate trusts
+
+    def __post_init__(self) -> None:
+        for attr in ("account", "gres", "mem", "qos", "constraint", "hint", "gpu_model", "gpus_per_node", "gpus"):
+            val = getattr(self, attr)
+            if isinstance(val, str) and val.strip().lower() == "none":
+                object.__setattr__(self, attr, "")
 
     def validate(self, *, allow_change_me: bool = False) -> SiteConfig:
         """Validate all fields of this `SiteConfig`."""
@@ -118,8 +126,8 @@ class SiteConfig:
         validate_slurm_token(self.name, "site name")
 
         if self.scheduler == "slurm":
-            # A partition is required unless a QOS is given: on MN5 the QOS (acc_debug, acc_ehpc, ...) selects the
-            # partition and no partition line is written.
+            # A partition is required unless a QOS is given: on MN5 the QOS (acc_ehpc, ...) selects the allocation
+            # and no --partition line is written.
             if not self.partition and not self.qos:
                 raise ValidationError(
                     "Site config with scheduler='slurm' requires a non-empty 'partition' "
@@ -132,8 +140,6 @@ class SiteConfig:
                         "Pass --partition <name> or run `aimip site init` to configure your cluster."
                     )
                 validate_slurm_token(self.partition, "site partition")
-            if self.qos:
-                validate_slurm_token(self.qos, "site qos")
 
             if self.account:
                 if not allow_change_me and self.account == "CHANGE_ME":
@@ -145,11 +151,23 @@ class SiteConfig:
 
             if self.gres:
                 validate_slurm_token(self.gres, "site gres")
+            if self.gpus_per_node:
+                validate_slurm_token(self.gpus_per_node, "site gpus_per_node")
+            if self.gpus:
+                validate_slurm_token(self.gpus, "site gpus")
+            if self.qos:
+                validate_slurm_token(self.qos, "site qos")
+            if self.constraint:
+                validate_slurm_token(self.constraint, "site constraint")
+            if self.hint not in ("", "nomultithread"):
+                raise ValidationError(
+                    f"Invalid site hint {self.hint!r}: expected 'nomultithread' or 'none'."
+                )
 
             validate_int_range(
                 self.cpus_per_task, "site cpus_per_task", min_value=1, max_value=256
             )
-            if self.mem:  # empty: no --mem line (MN5)
+            if self.mem:
                 validate_slurm_mem(self.mem)
             validate_slurm_time(self.max_time)
         else:
@@ -159,10 +177,22 @@ class SiteConfig:
                 validate_slurm_token(self.account, "site account")
             if self.gres:
                 validate_slurm_token(self.gres, "site gres")
+            if self.gpus_per_node:
+                validate_slurm_token(self.gpus_per_node, "site gpus_per_node")
+            if self.gpus:
+                validate_slurm_token(self.gpus, "site gpus")
+            if self.qos:
+                validate_slurm_token(self.qos, "site qos")
+            if self.constraint:
+                validate_slurm_token(self.constraint, "site constraint")
+            if self.hint not in ("", "nomultithread"):
+                raise ValidationError(
+                    f"Invalid site hint {self.hint!r}: expected 'nomultithread' or 'none'."
+                )
             validate_int_range(
                 self.cpus_per_task, "site cpus_per_task", min_value=1, max_value=256
             )
-            if self.mem:  # empty: no --mem line (MN5)
+            if self.mem:
                 validate_slurm_mem(self.mem)
             validate_slurm_time(self.max_time)
 
@@ -170,10 +200,12 @@ class SiteConfig:
             validate_safe_path(bind_path, label="site extra_ro_binds entry")
         for root_path in self.allowed_run_roots:
             validate_safe_path(root_path, label="site allowed_run_roots entry")
-        for group_dir in self.trusted_group_parents:
-            norm = validate_safe_path(group_dir, label="site trusted_group_parents entry")
-            if os.path.normpath(norm) == "/":
-                raise ValidationError("site trusted_group_parents may not contain '/'.")
+        for parent_path in self.trusted_group_parents:
+            validate_safe_path(parent_path, label="site trusted_group_parents entry")
+        if self.gpu_model:
+            validate_slurm_token(self.gpu_model, "site gpu_model")
+        if not isinstance(self.allow_group_parents, bool):
+            raise ValidationError("site.json 'allow_group_parents' must be a boolean.")
 
         return self
 
@@ -189,8 +221,16 @@ class SiteConfig:
                 "mem": self.mem,
                 "max_time": self.max_time,
             }
-            if self.qos:  # MN5; written only when set, so other sites' site.json is unchanged
+            if self.qos:
                 sbatch_block["qos"] = self.qos
+            if self.constraint:
+                sbatch_block["constraint"] = self.constraint
+            if self.gpus_per_node:
+                sbatch_block["gpus_per_node"] = self.gpus_per_node
+            if self.gpus:
+                sbatch_block["gpus"] = self.gpus
+            if self.hint != "nomultithread":
+                sbatch_block["hint"] = self.hint
         else:
             sbatch_block = {}
 
@@ -203,16 +243,52 @@ class SiteConfig:
             "extra_ro_binds": list(self.extra_ro_binds),
             "gpu_check": self.gpu_check,
         }
+        if self.gpu_model:
+            payload["gpu_model"] = self.gpu_model
         if self.allowed_run_roots:
             payload["allowed_run_roots"] = list(self.allowed_run_roots)
-        if self.trusted_group_parents:  # MN5
+        if self.allow_group_parents:
+            payload["allow_group_parents"] = True
+        if self.trusted_group_parents:
             payload["trusted_group_parents"] = list(self.trusted_group_parents)
         return payload
 
     @classmethod
     def preset(cls, preset_name: str) -> SiteConfig:
-        """Return a built-in `SiteConfig` preset (`levante`, `generic-slurm`, `mn5`, or `local`/`none`)."""
+        """Return a built-in `SiteConfig` preset (`levante`, `jupiter`, `mn5`, `lumi`, `generic-slurm`, or `local`/`none`)."""
         key = preset_name.strip().lower()
+        if key == "levante":
+            return cls(
+                name="levante",
+                scheduler="slurm",
+                runtime="apptainer",
+                partition="gpu",
+                account="CHANGE_ME",
+                gres="gpu:a100_80:1",
+                cpus_per_task=32,
+                mem="64G",
+                max_time="12:00:00",
+                run_root="/scratch/${U1}/${USER}/aimip-runs",
+                extra_ro_binds=("/work",),
+                gpu_check="nvidia-smi",
+            )
+        if key == "jupiter":
+            return cls(
+                name="jupiter",
+                scheduler="slurm",
+                runtime="apptainer",
+                partition="booster",
+                account="CHANGE_ME",
+                gres="gpu:1",
+                cpus_per_task=72,
+                mem="0",
+                max_time="12:00:00",
+                run_root="${HOME}/aimip-runs",
+                extra_ro_binds=(),
+                gpu_check="nvidia-smi",
+                gpu_model="gh200",
+                hint="",
+            )
         if key == "mn5":
             # BSC MareNostrum 5, accelerated (ACC) partition: 4 x H100-64GB and 80 cores per node. No partition: the
             # QOS places the job (acc_ehpc: up to 3 days; acc_debug: up to 2 h, one job at a time). MN5 asks for 20
@@ -232,21 +308,24 @@ class SiteConfig:
                 run_root="${HOME}/aimip-runs",
                 extra_ro_binds=(),
                 gpu_check="nvidia-smi",
+                gpu_model="h100",
             )
-        if key == "levante":
+        if key == "lumi":
             return cls(
-                name="levante",
+                name="lumi",
                 scheduler="slurm",
                 runtime="apptainer",
-                partition="gpu",
+                partition="small-g",
                 account="CHANGE_ME",
-                gres="gpu:a100_80:1",
-                cpus_per_task=32,
-                mem="64G",
-                max_time="12:00:00",
-                run_root="/scratch/${U1}/${USER}/aimip-runs",
-                extra_ro_binds=("/work",),
-                gpu_check="nvidia-smi",
+                gres="",
+                gpus_per_node="1",
+                cpus_per_task=7,
+                mem="56G",
+                max_time="72:00:00",
+                run_root="${HOME}/aimip-runs",
+                extra_ro_binds=(),
+                gpu_check="rocminfo",
+                gpu_model="mi250x",
             )
         if key == "generic-slurm":
             return cls(
@@ -279,7 +358,7 @@ class SiteConfig:
                 gpu_check="nvidia-smi",
             )
         raise ValidationError(
-            f"Unknown site preset {preset_name!r}: expected 'levante', 'generic-slurm', 'mn5', or 'local'."
+            f"Unknown site preset {preset_name!r}: expected 'levante', 'jupiter', 'mn5', 'lumi', 'generic-slurm', or 'local'."
         )
 
     @classmethod
@@ -321,17 +400,23 @@ class SiteConfig:
         partition_raw = str(_pick("partition", "partition", default=def_partition))
         # "none" (as for account and gres) means no partition line; with a qos that is the MN5 setup
         partition = "" if partition_raw.strip().lower() == "none" else partition_raw
-        qos_raw = str(_pick("qos", "qos", default=""))
-        qos = "" if qos_raw.strip().lower() == "none" else qos_raw
         account_raw = str(_pick("account", "account", default=def_account))
         account = "" if account_raw.strip().lower() == "none" else account_raw
         gres_raw = str(_pick("gres", "gres", default=def_gres))
         gres = "" if gres_raw.strip().lower() == "none" else gres_raw
+        gpus_per_node_raw = str(_pick("gpus_per_node", "gpus_per_node", default=""))
+        gpus_per_node = "" if gpus_per_node_raw.strip().lower() == "none" else gpus_per_node_raw.strip()
+        gpus_raw = str(_pick("gpus", "gpus", default=""))
+        gpus = "" if gpus_raw.strip().lower() == "none" else gpus_raw.strip()
+        if (gpus_per_node or gpus) and "gres" not in sb and "gres" not in raw:
+            gres = ""
         cpus_val = _pick(
             "cpus_per_task", "cpus_per_task", "cpus", default=def_cpus
         )
         mem = str(_pick("mem", "mem", default=def_mem))
-        mem = "" if mem.strip().lower() == "none" else mem  # no --mem line (MN5 refuses it)
+        qos = str(_pick("qos", "qos", default=""))
+        constraint = str(_pick("constraint", "constraint", default=""))
+        hint = str(_pick("hint", "hint", default="nomultithread"))
         max_time = str(
             _pick(
                 "max_time",
@@ -353,12 +438,18 @@ class SiteConfig:
             raise ValidationError("site.json 'allowed_run_roots' must be a list of paths.")
         allowed_run_roots = tuple(str(x) for x in raw_allowed if x)
 
-        raw_trusted = raw.get("trusted_group_parents", [])
+        gpu_check = str(raw.get("gpu_check") or "nvidia-smi")
+        gpu_model_raw = str(_pick("gpu_model", "gpu_model", default="")).strip()
+        gpu_model = "" if gpu_model_raw.lower() == "none" else gpu_model_raw
+        raw_agp = raw.get("allow_group_parents", False)
+        if not isinstance(raw_agp, bool):
+            raise ValidationError("site.json 'allow_group_parents' must be a boolean.")
+
+        raw_trusted = _pick("trusted_group_parents", "trusted_group_parents", default=[])
+        if isinstance(raw_trusted, str):
+            raw_trusted = [raw_trusted]
         if not isinstance(raw_trusted, list):
             raise ValidationError("site.json 'trusted_group_parents' must be a list of paths.")
-        trusted_group_parents = tuple(str(x) for x in raw_trusted if x)
-
-        gpu_check = str(raw.get("gpu_check") or "nvidia-smi")
 
         return cls(
             name=name,
@@ -374,9 +465,33 @@ class SiteConfig:
             extra_ro_binds=extra_ro_binds,
             allowed_run_roots=allowed_run_roots,
             gpu_check=gpu_check,
+            gpu_model=gpu_model,
             qos=qos,
-            trusted_group_parents=trusted_group_parents,
+            constraint=constraint,
+            hint=hint,
+            gpus_per_node=gpus_per_node,
+            gpus=gpus,
+            allow_group_parents=raw_agp,
+            trusted_group_parents=tuple(str(x) for x in raw_trusted if x),
         ).validate(allow_change_me=True)
+
+
+_ACTIVE_SITE_CONFIG_PATH: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "aimip_active_site_config_path", default=None
+)
+
+
+@contextlib.contextmanager
+def active_site_config_scope(site_config_path: str | None) -> Iterator[None]:
+    """Temporarily bind an explicit `--site-config` path for nested path/root validators."""
+    if not site_config_path:
+        yield
+        return
+    token = _ACTIVE_SITE_CONFIG_PATH.set(site_config_path)
+    try:
+        yield
+    finally:
+        _ACTIVE_SITE_CONFIG_PATH.reset(token)
 
 
 def resolve_site_config_path(
@@ -387,6 +502,10 @@ def resolve_site_config_path(
     """Resolve `(site_json_path, is_explicit)` from args or `$AIMIP_SITE_CONFIG` / `$AIMIP_HOME` / `$AIMIP_PLAYGROUND`."""
     if explicit_path:
         return validate_safe_path(explicit_path, label="--out site.json"), True
+
+    ctx_explicit = _ACTIVE_SITE_CONFIG_PATH.get()
+    if ctx_explicit:
+        return validate_safe_path(ctx_explicit, label="--site-config"), True
 
     env_explicit = os.environ.get("AIMIP_SITE_CONFIG")
     if env_explicit:
@@ -430,21 +549,26 @@ def load_site_config(explicit_path: str | None = None) -> SiteConfig:
 
 def init_site_config(
     *,
-    preset: str = "levante",
+    preset: str = "generic-slurm",
     out_path: str | None = None,
     scheduler: str | None = None,
     runtime: str | None = None,
     partition: str | None = None,
     account: str | None = None,
     gres: str | None = None,
+    gpus_per_node: str | None = None,
+    gpus: str | None = None,
     cpus_per_task: int | None = None,
     mem: str | None = None,
+    qos: str | None = None,
+    constraint: str | None = None,
+    hint: str | None = None,
     max_time: str | None = None,
     run_root: str | None = None,
     extra_ro_binds: Sequence[str] | None = None,
     allowed_run_roots: Sequence[str] | None = None,
+    allow_group_parents: bool | None = None,
     overwrite: bool = False,
-    qos: str | None = None,
     trusted_group_parents: Sequence[str] | None = None,
 ) -> tuple[str, SiteConfig]:
     """Build, validate, and write `site.json` (`$AIMIP_HOME/site.json` or `out_path`)."""
@@ -457,29 +581,56 @@ def init_site_config(
         )
 
     base = SiteConfig.preset(preset)
+    norm_partition: str | None = None
+    if partition is not None:
+        norm_partition = "" if partition.strip().lower() == "none" else partition.strip()
+    norm_trusted: tuple[str, ...] | None = None
+    if trusted_group_parents is not None:
+        if isinstance(trusted_group_parents, str):
+            trusted_parts = [tok.strip() for tok in trusted_group_parents.split(",")]
+        else:
+            trusted_parts = [tok.strip() for tok in trusted_group_parents]
+        norm_trusted = tuple(part for part in trusted_parts if part and part.lower() != "none")
     norm_account: str | None = None
     if account is not None:
         norm_account = "" if account.strip().lower() == "none" else account.strip()
     norm_gres: str | None = None
     if gres is not None:
         norm_gres = "" if gres.strip().lower() == "none" else gres.strip()
-    norm_partition: str | None = None
-    if partition is not None:
-        norm_partition = "" if partition.strip().lower() == "none" else partition.strip()
-    norm_qos: str | None = None
-    if qos is not None:
-        norm_qos = "" if qos.strip().lower() == "none" else qos.strip()
+    norm_gpus_per_node: str | None = None
+    if gpus_per_node is not None:
+        norm_gpus_per_node = "" if gpus_per_node.strip().lower() == "none" else gpus_per_node.strip()
+    norm_gpus: str | None = None
+    if gpus is not None:
+        norm_gpus = "" if gpus.strip().lower() == "none" else gpus.strip()
+    eff_gpus_per_node = norm_gpus_per_node if norm_gpus_per_node is not None else base.gpus_per_node
+    eff_gpus = norm_gpus if norm_gpus is not None else base.gpus
+    eff_gres = norm_gres if norm_gres is not None else base.gres
+    if norm_gres and norm_gpus_per_node is None:
+        eff_gpus_per_node = ""
+    if norm_gres and norm_gpus is None:
+        eff_gpus = ""
+    if norm_gpus_per_node and norm_gpus is None:
+        eff_gpus = ""
+    if norm_gpus and norm_gpus_per_node is None:
+        eff_gpus_per_node = ""
+    if norm_gres is None and (eff_gpus_per_node or eff_gpus):
+        eff_gres = ""
 
     cfg = dataclasses.replace(
         base,
         scheduler=scheduler.strip().lower() if scheduler is not None else base.scheduler,
         runtime=runtime.strip().lower() if runtime is not None else base.runtime,
         partition=norm_partition if norm_partition is not None else base.partition,
-        qos=norm_qos if norm_qos is not None else base.qos,
         account=norm_account if norm_account is not None else base.account,
-        gres=norm_gres if norm_gres is not None else base.gres,
+        gres=eff_gres,
+        gpus_per_node=eff_gpus_per_node,
+        gpus=eff_gpus,
         cpus_per_task=cpus_per_task if cpus_per_task is not None else base.cpus_per_task,
-        mem=(("" if mem.strip().lower() == "none" else mem.strip()) if mem is not None else base.mem),
+        mem=mem.strip() if mem is not None else base.mem,
+        qos=qos.strip() if qos is not None else base.qos,
+        constraint=constraint.strip() if constraint is not None else base.constraint,
+        hint=hint.strip() if hint is not None else base.hint,
         max_time=max_time if max_time is not None else base.max_time,
         run_root=run_root if run_root is not None else base.run_root,
         extra_ro_binds=(
@@ -490,21 +641,31 @@ def init_site_config(
             if allowed_run_roots is not None
             else base.allowed_run_roots
         ),
+        allow_group_parents=(
+            bool(allow_group_parents)
+            if allow_group_parents is not None
+            else base.allow_group_parents
+        ),
         trusted_group_parents=(
-            tuple(trusted_group_parents)
-            if trusted_group_parents is not None
-            else base.trusted_group_parents
+            norm_trusted if norm_trusted is not None else base.trusted_group_parents
         ),
     ).validate(allow_change_me=False)
 
     parent = os.path.dirname(target_path) or "/"
-    os.makedirs(parent, exist_ok=True)
     tmp_path = os.path.join(parent, f".site_{uuid.uuid4().hex}.json.tmp")
     try:
+        os.makedirs(parent, exist_ok=True)
         with open(tmp_path, "w", encoding="utf-8") as fh:
             json.dump(cfg.to_dict(), fh, indent=2)
             fh.write("\n")
         os.replace(tmp_path, target_path)
+    except OSError as exc:
+        raise ConfigError(
+            f"Cannot write site config {target_path}: {exc} "
+            "(if the install prefix is mounted read-only inside the container, pass `--out <writable-path>/site.json` "
+            "and pass `--site-config <writable-path>/site.json` or re-run the host installer).",
+            field="out",
+        ) from exc
     finally:
         if os.path.exists(tmp_path):
             try:

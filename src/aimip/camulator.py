@@ -53,6 +53,7 @@ import zipfile
 
 from .errors import ConfigError, ValidationError
 from .safe_pickle import (
+    check_cuda_arch_supported,
     compute_sha256sum_tree_digest,
     normalize_sha256,
     open_verified_bound_stream,
@@ -200,18 +201,45 @@ def camulator_forcing_rel_path(scenario: str) -> str:
     )
 
 
+def _container_opt_root() -> str | None:
+    override = (os.environ.get("AIMIP_CONTAINER_OPT_ROOT") or "").strip()
+    if override:
+        return override.rstrip("/")
+    if os.path.realpath(sys.executable).startswith("/opt/aimip/"):
+        return "/opt/aimip"
+    return None
+
+
 def camulator_python() -> str:
     """Return the absolute executable path of the isolated CAMulator Python environment (`numpy<2`, `torch==2.4.1`)."""
     raw = os.environ.get("AIMIP_CAMULATOR_PYTHON")
+    croot = _container_opt_root()
     if not raw:
-        home = os.environ.get("AIMIP_HOME") or os.environ.get("AIMIP_PLAYGROUND")
-        cand = os.path.join(home.rstrip("/"), "venv-camulator", "bin", "python") if home else ""
-        if cand and (os.path.exists(cand) or not os.path.exists(DEFAULT_CAMULATOR_PYTHON)):
-            raw = cand
+        if croot:
+            raw = os.path.join(croot, "venv-camulator", "bin", "python")
         else:
-            raw = DEFAULT_CAMULATOR_PYTHON
+            home = os.environ.get("AIMIP_HOME") or os.environ.get("AIMIP_PLAYGROUND")
+            cand = os.path.join(home.rstrip("/"), "venv-camulator", "bin", "python") if home else ""
+            if cand and (os.path.exists(cand) or not os.path.exists(DEFAULT_CAMULATOR_PYTHON)):
+                raw = cand
+            else:
+                raw = DEFAULT_CAMULATOR_PYTHON
     path = validate_safe_path(raw, label="CAMulator python")
     if not os.path.isabs(path) or not os.access(path, os.X_OK):
+        if croot and not os.environ.get("AIMIP_CAMULATOR_PYTHON"):
+            import platform
+
+            arch = platform.machine().lower()
+            if arch in ("aarch64", "arm64"):
+                raise ConfigError(
+                    f"The isolated CAMulator environment is not available in container images on {arch} "
+                    f"({path}; CAMulator is pinned to PyTorch 2.4.1 for CUDA 12.1, which has no build for ARM or Blackwell GPUs). "
+                    "Run camulator on an A100 or H100 node, or use another model (PyTorch for CUDA 13; see 'Known limits' in README.md)."
+                )
+            raise ConfigError(
+                f"The isolated CAMulator environment is missing in this container image ({path}). "
+                "Rebuild the container image with `install/install-container.sh ... --build`."
+            )
         raise ConfigError(
             f"The isolated CAMulator environment is missing ({path}; CAMulator requires torch 2.4.1, "
             "torch_harmonics 0.7.2, and numpy<2). Re-run `install/install-native.sh --with-camulator` "
@@ -875,8 +903,10 @@ def consolidate_camulator_monthly_outputs(
         v_lon[:] = lon
 
         v_time = out_ds.createVariable("time", "i8", ("time",))
-        v_time.units = "months"
-        v_time[:] = np.arange(n_months, dtype=np.int64)
+        v_time.units = "days since 1970-01-01 00:00:00"
+        v_time.calendar = "noleap"
+        v_time.long_name = "first day of the month"
+        v_time[:] = [noleap_days_since_1970(yy, mm, 1) for _, yy, mm, _, _ in parsed_files]
 
         v_valid = out_ds.createVariable("valid_time", "i8", ("sample", "time"))
         v_valid.units = "days since 1970-01-01 00:00:00"
@@ -889,7 +919,9 @@ def consolidate_camulator_monthly_outputs(
 
         for v_name in present_sfc:
             v_meta = meta_doc.get(v_name) if isinstance(meta_doc.get(v_name), dict) else {}
-            nc_var = out_ds.createVariable(v_name, "f4", ("sample", "time", "lat", "lon"))
+            nc_var = out_ds.createVariable(
+                v_name, "f4", ("sample", "time", "lat", "lon"), fill_value=np.float32(np.nan)
+            )
             if v_meta.get("units"):
                 nc_var.units = str(v_meta["units"])
             if v_meta.get("long_name"):
@@ -941,6 +973,7 @@ def consolidate_camulator_monthly_outputs(
                     complevel=1,
                     shuffle=True,
                     chunksizes=(1, levels.size, lat.size, lon.size),
+                    fill_value=np.float32(np.nan),
                 )
                 if v_meta.get("units"):
                     lvar.units = str(v_meta["units"])
@@ -1148,6 +1181,7 @@ def run_camulator(out_dir: str, job: Mapping[str, Any]) -> dict[str, Any]:
             raise SystemExit(
                 f"{requested_device} requested for camulator, but CUDA is unavailable in this job; refusing silent CPU fallback."
             )
+        check_cuda_arch_supported(torch, model_name="camulator", device=requested_device)
         qc_device = "cuda"
     elif requested_device == "cpu":
         qc_device = "cpu"

@@ -28,7 +28,7 @@ import uuid
 import zipfile
 from typing import Any
 
-from .errors import ValidationError
+from .errors import ConfigError, ValidationError
 from .validators import makedirs_no_group_other_write, strip_group_other_write, validate_safe_path
 
 _HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
@@ -527,10 +527,13 @@ def compute_sha256sum_tree_digest(
     *,
     label: str = "source tree",
     chunk_size: int = 4 * 1024 * 1024,
+    allow_in_tree_symlinks: bool = False,
 ) -> tuple[str, int]:
     """Compute `(tree_sha256, file_count)` matching `LC_ALL=C find . -type f | sort | xargs sha256sum | sha256sum`.
 
-    Refuses symlinks, foreign owners, and group- or world-writable directories or files.
+    Refuses symlinks (unless `allow_in_tree_symlinks=True`, which permits only relative symlinks
+    whose resolved target stays strictly inside `root_dir`), foreign owners, and group- or
+    world-writable directories or files.
     Skips a top-level `.git` directory only; nested `.git` entries are refused.
     """
     safe_root = validate_safe_path(root_dir, label=label)
@@ -538,6 +541,15 @@ def compute_sha256sum_tree_digest(
         raise ValidationError(f"{label} is missing, not a directory, or symlinked: {safe_root}")
     owners = _trusted_owners_for_path(safe_root)
     _verify_directory_permissions(safe_root, label=label, owners=owners, allow_sticky=False)
+    root_real = os.path.realpath(safe_root)
+
+    def _validate_in_tree_symlink(link_path: str) -> None:
+        link_target = os.readlink(link_path)
+        if os.path.isabs(link_target):
+            raise ValidationError(f"Refusing absolute symlink inside {label}: {link_path} -> {link_target}")
+        resolved_target = os.path.realpath(os.path.join(os.path.dirname(link_path), link_target))
+        if resolved_target != root_real and not resolved_target.startswith(root_real + os.sep):
+            raise ValidationError(f"Refusing escaping symlink inside {label}: {link_path} -> {link_target}")
 
     entries: list[tuple[str, str]] = []
     for walk_root, dirs, files in os.walk(safe_root, topdown=True, followlinks=False):
@@ -551,12 +563,23 @@ def compute_sha256sum_tree_digest(
         dirs.sort()
         files.sort()
         _verify_directory_permissions(walk_root, label=label, owners=owners, allow_sticky=False)
+        kept_dirs: list[str] = []
         for dname in dirs:
             dpath = os.path.join(walk_root, dname)
+            if os.path.islink(dpath):
+                if allow_in_tree_symlinks:
+                    _validate_in_tree_symlink(dpath)
+                    continue
+                raise ValidationError(f"Refusing symlinked directory inside {label}: {dpath}")
             _verify_directory_permissions(dpath, label=label, owners=owners, allow_sticky=False)
+            kept_dirs.append(dname)
+        dirs[:] = kept_dirs
         for fname in files:
             fpath = os.path.join(walk_root, fname)
             if os.path.islink(fpath):
+                if allow_in_tree_symlinks:
+                    _validate_in_tree_symlink(fpath)
+                    continue
                 raise ValidationError(f"Refusing symlinked file inside {label}: {fpath}")
             rel = os.path.relpath(fpath, safe_root).replace(os.sep, "/")
             entries.append((f"./{rel}", fpath))
@@ -833,3 +856,98 @@ def stage_verified_code_snapshot(
         raise
 
     return safe_dst
+
+
+def resolve_compiled_cuda_arch_list(pg_root: str | None = None) -> str:
+    """Return the compiled CUDA architecture list from env, `variant.json`, or `DEFAULT_CUDA_ARCH_LIST`."""
+    import json
+    from . import DEFAULT_CUDA_ARCH_LIST
+
+    env_list = (os.environ.get("AIMIP_CUDA_ARCH_LIST") or "").strip()
+    if env_list:
+        return env_list
+    cand_files: list[str] = []
+    env_vf = (os.environ.get("AIMIP_VARIANT_FILE") or "").strip()
+    if env_vf:
+        cand_files.append(env_vf)
+    for root in (pg_root, os.environ.get("AIMIP_HOME"), os.environ.get("AIMIP_PLAYGROUND")):
+        if root:
+            cand_files.append(os.path.join(root, "variant.json"))
+    cand_files.append("/opt/aimip/variant.json")
+    for vf in cand_files:
+        if vf and os.path.isfile(vf) and not os.path.islink(vf):
+            try:
+                with open(vf, encoding="utf-8") as fh:
+                    vdoc = json.load(fh)
+                if isinstance(vdoc, Mapping) and str(vdoc.get("cuda_arch_list") or "").strip():
+                    return str(vdoc["cuda_arch_list"]).strip()
+            except (OSError, ValueError):
+                continue
+    return DEFAULT_CUDA_ARCH_LIST
+
+
+def cuda_arch_list_supports_cap(arch_list_str: str, major: int, minor: int) -> bool:
+    """Return True when `TORCH_CUDA_ARCH_LIST`-style *arch_list_str* covers compute capability `(major, minor)`."""
+    tokens = [t.strip() for t in re.split(r"[;,\s]+", arch_list_str or "") if t.strip()]
+    if not tokens:
+        return True
+    for tok in tokens:
+        has_ptx = "+PTX" in tok.upper()
+        base = tok.split("+", 1)[0].strip().rstrip("aAfF")
+        m = re.match(r"^(\d+)\.(\d+)$", base)
+        if not m:
+            continue
+        c_maj, c_min = int(m.group(1)), int(m.group(2))
+        if c_maj == major and c_min <= minor:
+            return True
+        if has_ptx and (c_maj, c_min) <= (major, minor):
+            return True
+    return False
+
+
+def check_cuda_arch_supported(
+    torch_mod: Any,
+    *,
+    model_name: str,
+    device: str = "cuda",
+) -> None:
+    """Fail fast with a clear message when the active GPU's compute capability lacks cubin/PTX support in *torch_mod*."""
+    get_cap = getattr(torch_mod.cuda, "get_device_capability", None)
+    get_archs = getattr(torch_mod.cuda, "get_arch_list", None)
+    if not callable(get_cap) or not callable(get_archs):
+        return
+    dev_idx = 0
+    if ":" in device:
+        _, _, tail = device.partition(":")
+        if tail.isdigit():
+            dev_idx = int(tail)
+    major, minor = get_cap(dev_idx)
+    arch_list = [str(a) for a in (get_archs() or ())]
+    if not arch_list:
+        return
+
+    for entry in arch_list:
+        if entry.startswith("sm_"):
+            digits = entry[3:].rstrip("af")
+            if digits.isdigit():
+                val = int(digits)
+                if (val // 10) == major and (val % 10) <= minor:
+                    return
+        elif entry.startswith("compute_"):
+            digits = entry[len("compute_") :].rstrip("af")
+            if digits.isdigit():
+                val = int(digits)
+                if (val // 10, val % 10) <= (major, minor):
+                    return
+
+    want_sm = f"sm_{major}{minor}"
+    get_name = getattr(torch_mod.cuda, "get_device_name", None)
+    dev_name = str(get_name(dev_idx)) if callable(get_name) else "GPU"
+    tver = getattr(torch_mod, "__version__", "unknown")
+    raise ConfigError(
+        f"{model_name} cannot run on {dev_name} (compute capability {major}.{minor} / {want_sm}) "
+        f"with installed PyTorch {tver} (compiled for {', '.join(arch_list)}, without {want_sm} or compatible PTX). "
+        f"{model_name} is pinned to PyTorch 2.4.1 for CUDA 12.1, which has no build for Blackwell GPUs or ARM; "
+        f"run {model_name} on an A100 or H100 node, or use another model (PyTorch for CUDA 13; see 'Known limits' in README.md)."
+    )
+

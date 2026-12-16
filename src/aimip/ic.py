@@ -28,6 +28,7 @@ import dataclasses
 import datetime
 import json
 import os
+import sys
 import uuid
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
@@ -184,13 +185,19 @@ def inspect_ic_file(path: str) -> ICFileInfo:
     )
 
 
-def list_model_ics(model: ModelSpec) -> list[ICFileInfo]:
+def list_model_ics(
+    model: ModelSpec,
+    *,
+    data_dir: str | None = None,
+    playground_dir: str | None = None,
+) -> list[ICFileInfo]:
     """Decode and return `ICFileInfo` for every shipped/staged atmosphere IC file of *model*."""
     paths = list(model.ic_files)
     if not paths and model.family == "md":
-        from .registry import resolve_data_dir
+        from .registry import resolve_data_dir, resolve_playground_dir
 
-        data_root = resolve_data_dir()
+        resolved_pg = resolve_playground_dir(playground_dir)
+        data_root = resolve_data_dir(data_dir, playground_dir=resolved_pg)
         if data_root:
             md_ic_dir = os.path.join(data_root, "inputs", model.name, "ic")
             if os.path.isdir(md_ic_dir) and not os.path.islink(md_ic_dir):
@@ -326,6 +333,7 @@ def prepare_spin(
     forcing_set_name: str | None = None,
     slurm_opts: SlurmOptions | None = None,
     site_config: Any = None,
+    site_config_path: str | None = None,
     playground_dir: str | None = None,
     data_dir: str | None = None,
     auto_fetch: bool = True,
@@ -341,6 +349,46 @@ def prepare_spin(
     After completion, `aimip collect <spin_dir> --out <ic.nc>` merges all `restart.nc`
     files (or coupled `atmosphere/restart.nc` + `ocean/restart.nc`) into K-member IC netCDF(s).
     """
+    from .site_config import active_site_config_scope
+
+    with active_site_config_scope(site_config_path):
+        return _prepare_spin_inner(
+            model=model,
+            from_times=from_times,
+            to_time=to_time,
+            spin_dir=spin_dir,
+            mode=mode,
+            seed=seed,
+            lora_path=lora_path,
+            forcing_set_name=forcing_set_name,
+            slurm_opts=slurm_opts,
+            site_config=site_config,
+            site_config_path=site_config_path,
+            playground_dir=playground_dir,
+            data_dir=data_dir,
+            auto_fetch=auto_fetch,
+            argv=argv,
+        )
+
+
+def _prepare_spin_inner(
+    *,
+    model: ModelSpec,
+    from_times: Sequence[str],
+    to_time: str,
+    spin_dir: str | None = None,
+    mode: str = "dry-run",
+    seed: int = 0,
+    lora_path: str | None = None,
+    forcing_set_name: str | None = None,
+    slurm_opts: SlurmOptions | None = None,
+    site_config: Any = None,
+    site_config_path: str | None = None,
+    playground_dir: str | None = None,
+    data_dir: str | None = None,
+    auto_fetch: bool = True,
+    argv: Sequence[str] | None = None,
+) -> dict[str, Any]:
     from .runner import (
         SlurmOptions,
         default_out_dir,
@@ -364,7 +412,15 @@ def prepare_spin(
         raise ValidationError("Spin --from requires at least one shipped IC timestamp.")
 
     if lora_path is not None:
-        validate_visible_input_path(lora_path, label="--lora checkpoint path")
+        if model.is_coupled:
+            raise ConfigError(
+                f"--lora single-module checkpoint override is not supported for coupled model {model.name!r}."
+            )
+        validate_visible_input_path(
+            lora_path,
+            label="--lora checkpoint path",
+            site_config_path=site_config_path,
+        )
 
     normalized_from = [
         validate_iso_timestamp(raw_ti, label="--from timestamp") for raw_ti in cleaned_from
@@ -387,17 +443,23 @@ def prepare_spin(
     if spin_dir is not None:
         safe_spin_pre = validate_safe_path(spin_dir, label="spin --out directory")
         _ensure_outside_playground(safe_spin_pre, playground_dir, "spin directory")
-        resolved_spin_dir = validate_run_path(spin_dir, label="spin --out directory")
+        resolved_spin_dir = validate_run_path(
+            spin_dir, label="spin --out directory", site_config_path=site_config_path
+        )
     else:
         resolved_spin_dir = default_out_dir(
             f"{model.name}-spin",
             norm_to,
             extra_entropy=",".join(cleaned_from),
+            site_config=site_config,
+            site_config_path=site_config_path,
         )
         _ensure_outside_playground(resolved_spin_dir, playground_dir, "spin directory")
 
     manifest_path = validate_run_path(
-        f"{resolved_spin_dir}/spin-manifest.json", label="spin-manifest.json"
+        f"{resolved_spin_dir}/spin-manifest.json",
+        label="spin-manifest.json",
+        site_config_path=site_config_path,
     )
     if os.path.exists(manifest_path):
         raise ConfigError(
@@ -509,12 +571,14 @@ def prepare_spin(
     member_records: list[dict[str, Any]] = []
     member_dirs: list[str] = []
     sbatch_paths: list[str] = []
-    site_cfg = site_config if site_config is not None else load_site_config()
+    site_cfg = site_config if site_config is not None else load_site_config(site_config_path)
     base_slurm = slurm_opts if slurm_opts is not None else SlurmOptions.from_site(site_cfg)
 
     for idx, (norm_ti, ic_info, ocean_info, steps_i, fs_name) in enumerate(plan):
         member_dir = validate_run_path(
-            f"{resolved_spin_dir}/{idx}", label=f"spin member {idx} dir"
+            f"{resolved_spin_dir}/{idx}",
+            label=f"spin member {idx} dir",
+            site_config_path=site_config_path,
         )
         member_seed = validate_seed(min(validated_seed + idx * 1000, (2**31) - 10))
         m_manifest = prepare_run(
@@ -561,12 +625,25 @@ def prepare_spin(
         member_records.append(rec)
 
     total_spin_steps = sum(int(m["steps"]) for m in member_records)
+    from .runner import format_unmeasured_gpu_walltime_note, resolve_walltime_gpu_safety
+
+    spin_gpu_factor, spin_gpu_label = resolve_walltime_gpu_safety(
+        site_cfg,
+        gres_override=base_slurm.gres,
+        constraint_override=base_slurm.constraint,
+    )
     spin_walltime = estimate_slurm_walltime(
         steps=total_spin_steps,
         timestep_hours=model.timestep_hours,
         n_trajectories=1,
         max_walltime=site_cfg.max_time,
+        gpu_safety_factor=spin_gpu_factor,
     )
+    if base_slurm.scheduler == "slurm" and base_slurm.time is None and spin_gpu_factor > 1:
+        print(
+            format_unmeasured_gpu_walltime_note(spin_gpu_label, spin_walltime),
+            file=sys.stderr,
+        )
     spin_sbatch_script = render_sbatch_script(
         model_name=f"{model.name}-spin",
         out_dir=resolved_spin_dir,
@@ -574,9 +651,12 @@ def prepare_spin(
         slurm_opts=base_slurm,
         default_walltime=spin_walltime,
         exec_dirs=member_dirs,
+        site_config_path=site_config_path,
     )
     spin_sbatch_path = validate_run_path(
-        f"{resolved_spin_dir}/job.sbatch", label="spin job.sbatch"
+        f"{resolved_spin_dir}/job.sbatch",
+        label="spin job.sbatch",
+        site_config_path=site_config_path,
     )
     with open(spin_sbatch_path, "w", encoding="utf-8") as sbatch_fh:
         sbatch_fh.write(spin_sbatch_script)
@@ -929,6 +1009,7 @@ def collect_spin(
     shipped_ic_reference: str | None = None,
     shipped_ocean_ic_reference: str | None = None,
     playground_dir: str | None = None,
+    site_config_path: str | None = None,
 ) -> ICFileInfo:
     """Merge `<spin_dir>/0..K-1/restart.nc` into `<out_ic_path>` with leading `sample` dim.
 
@@ -936,11 +1017,40 @@ def collect_spin(
     into `<out_ic_path>` and `<member>/ocean/restart.nc` into `<out_ocean_ic_path>`
     (defaulting to `<stem>_ocean.nc`).
     """
-    safe_out_pre = validate_safe_path(out_ic_path, label="output IC path")
-    _ensure_outside_playground(safe_out_pre, playground_dir, "collected spin IC")
-    validated_spin_dir = validate_run_path(spin_dir, label="spin directory")
-    validated_out = validate_run_path(out_ic_path, label="output IC path")
+    from .site_config import active_site_config_scope
 
+    with active_site_config_scope(site_config_path):
+        safe_out_pre = validate_safe_path(out_ic_path, label="output IC path")
+        _ensure_outside_playground(safe_out_pre, playground_dir, "collected spin IC")
+        validated_spin_dir = validate_run_path(
+            spin_dir, label="spin directory", site_config_path=site_config_path
+        )
+        validated_out = validate_run_path(
+            out_ic_path, label="output IC path", site_config_path=site_config_path
+        )
+        return _collect_spin_validated(
+            validated_spin_dir,
+            validated_out,
+            out_ocean_ic_path=out_ocean_ic_path,
+            target_time=target_time,
+            shipped_ic_reference=shipped_ic_reference,
+            shipped_ocean_ic_reference=shipped_ocean_ic_reference,
+            playground_dir=playground_dir,
+            site_config_path=site_config_path,
+        )
+
+
+def _collect_spin_validated(
+    validated_spin_dir: str,
+    validated_out: str,
+    *,
+    out_ocean_ic_path: str | None = None,
+    target_time: str | None = None,
+    shipped_ic_reference: str | None = None,
+    shipped_ocean_ic_reference: str | None = None,
+    playground_dir: str | None = None,
+    site_config_path: str | None = None,
+) -> ICFileInfo:
     if os.path.exists(validated_out):
         raise ConfigError(
             f"Refusing to overwrite existing output IC file: {validated_out}"
@@ -961,7 +1071,9 @@ def collect_spin(
     if manifest is not None and isinstance(manifest.get("members"), list):
         for item in manifest["members"]:
             m_dir = validate_run_path(
-                str(item["experiment_dir"]), label="spin member experiment_dir"
+                str(item["experiment_dir"]),
+                label="spin member experiment_dir",
+                site_config_path=site_config_path,
             )
             member_dirs.append(m_dir)
     else:
@@ -979,7 +1091,9 @@ def collect_spin(
         for idx in numeric_entries:
             member_dirs.append(
                 validate_run_path(
-                    f"{validated_spin_dir}/{idx}", label=f"spin member {idx} dir"
+                    f"{validated_spin_dir}/{idx}",
+                    label=f"spin member {idx} dir",
+                    site_config_path=site_config_path,
                 )
             )
 
@@ -1031,7 +1145,11 @@ def collect_spin(
                 "--ocean-out is only valid when collecting a coupled model spin."
             )
         single_restarts = [
-            validate_run_path(f"{m_dir}/restart.nc", label=f"member {idx} restart.nc")
+            validate_run_path(
+                f"{m_dir}/restart.nc",
+                label=f"member {idx} restart.nc",
+                site_config_path=site_config_path,
+            )
             for idx, m_dir in enumerate(member_dirs)
         ]
         return _merge_restart_files(
@@ -1053,7 +1171,7 @@ def collect_spin(
         safe_ocean_pre, playground_dir, "collected spin ocean IC"
     )
     validated_ocean_out = validate_run_path(
-        raw_ocean_out, label="output ocean IC path"
+        raw_ocean_out, label="output ocean IC path", site_config_path=site_config_path
     )
     if validated_ocean_out == validated_out:
         raise ConfigError(
@@ -1082,6 +1200,7 @@ def collect_spin(
         validate_run_path(
             f"{m_dir}/atmosphere/restart.nc",
             label=f"member {idx} atmosphere/restart.nc",
+            site_config_path=site_config_path,
         )
         for idx, m_dir in enumerate(member_dirs)
     ]
@@ -1089,6 +1208,7 @@ def collect_spin(
         validate_run_path(
             f"{m_dir}/ocean/restart.nc",
             label=f"member {idx} ocean/restart.nc",
+            site_config_path=site_config_path,
         )
         for idx, m_dir in enumerate(member_dirs)
     ]

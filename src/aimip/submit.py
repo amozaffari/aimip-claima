@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import fcntl
+import grp
 import json
 import os
 import pwd
@@ -22,7 +23,7 @@ import tempfile
 from typing import Any
 
 from .errors import ConfigError, ExecutionError, ValidationError
-from .site_config import load_site_config
+from .site_config import expand_run_root_template, load_site_config
 
 _WRAPPER_SAFE_PATH_RE = re.compile(r"\A/[A-Za-z0-9._/+-]*\Z")
 _SBATCH_VAL_RE = re.compile(r"\A[A-Za-z0-9._/:%+-]+\Z")
@@ -71,7 +72,11 @@ ALLOWED_SBATCH_KEYS: frozenset[str] = frozenset(
         # so `job.sbatch` may carry `#SBATCH --qos=` (site.json `sbatch.qos`, or `--qos` on the command line).
         "qos",
         "account",
+        "qos",
+        "constraint",
         "gres",
+        "gpus-per-node",
+        "gpus",
         "cpus-per-task",
         "mem",
         "time",
@@ -94,7 +99,9 @@ TRUSTED_RUN_FILES: tuple[str, ...] = (
     ".submit.lock",
     "slurm.jobid",
     "sacct.txt",
+    "squeue.txt",
     "local.pid",
+    "local-exited.txt",
     "local-run.log",
     "ic_members.nc",
     "ic_members_atmosphere.nc",
@@ -110,7 +117,10 @@ def check_safe_path(path: str) -> str:
     if not isinstance(path, str) or not path.startswith("/"):
         raise ValidationError(f"path must be absolute: {path}")
     if ".." in path or not _WRAPPER_SAFE_PATH_RE.match(path):
-        raise ValidationError(f"refusing path: {path}")
+        hint = "; pass --run-root <scratch-path> if $HOME contains '@'" if "@" in path else ""
+        raise ValidationError(
+            f"refusing path: {path} (allowed characters: A-Za-z0-9._/+- without '..' or spaces{hint})"
+        )
     return path
 
 
@@ -139,10 +149,10 @@ def _uid_name(uid: int) -> str:
 # writable by its group but not by everyone. Every other directory in the path is checked as before. Accepting it
 # means trusting the members of that Unix group (colleagues of the same department or project) not to swap
 # directories under you; that is the trust MN5 already asks of its users.
-def trusted_group_parents() -> frozenset[str]:
+def trusted_group_parents(site_config_path: str | None = None) -> frozenset[str]:
     """Group directories `site.json` (`trusted_group_parents`) accepts above a run directory (MN5); empty if none."""
     try:
-        site = load_site_config()
+        site = load_site_config(site_config_path)
     except Exception:
         # No readable site configuration: keep the strict rule.
         return frozenset()
@@ -159,20 +169,237 @@ def is_trusted_group_parent(path: str, st: os.stat_result, trusted: frozenset[st
     )
 
 
-def check_ancestry(path: str, *, caller_uid: int | None = None) -> None:
+def _group_name(gid: int) -> str:
+    try:
+        return grp.getgrgid(gid).gr_name
+    except KeyError:
+        return str(gid)
+
+
+def _site_allows_group_parents(site_config_path: str | None = None) -> bool:
+    try:
+        return bool(load_site_config(site_config_path).allow_group_parents)
+    except Exception:
+        return False
+
+
+def _resolve_active_run_roots(
+    explicit_run_root: str | None = None,
+    *,
+    site_config_path: str | None = None,
+) -> tuple[str, str]:
+    """Return `(logical_run_root, realpath_run_root)` if configured, else `('', '')`."""
+    raw = (explicit_run_root or os.environ.get("AIMIP_DEFAULT_OUT_ROOT") or "").strip()
+    if not raw:
+        try:
+            raw = expand_run_root_template(load_site_config(site_config_path).run_root) or ""
+        except Exception:
+            raw = ""
+    raw = raw.rstrip("/")
+    if not raw or raw == "/":
+        return "", ""
+    try:
+        phys = os.path.realpath(raw).rstrip("/")
+    except OSError:
+        phys = ""
+    if phys == "/":
+        phys = ""
+    return raw, phys
+
+
+def _is_strict_ancestor(ancestor: str, child: str) -> bool:
+    anc = ancestor.rstrip("/")
+    ch = child.rstrip("/")
+    return bool(anc and anc != "/" and ch and ch != "/" and ch.startswith(anc + "/"))
+
+
+def _is_at_or_under(path: str, root: str) -> bool:
+    p = path.rstrip("/")
+    r = root.rstrip("/")
+    return bool(r and r != "/" and (p == r or p.startswith(r + "/")))
+
+
+def _is_setgid_project_ancestor_shape(
+    ancestor: str,
+    target_path: str,
+    *,
+    ast_mode: int,
+    caller_uid: int,
+    explicit_run_root: str | None = None,
+    require_existing_run_root: bool = True,
+    site_config_path: str | None = None,
+) -> bool:
+    """Return True ONLY when *ancestor* is a `setgid` (`2775`/`2770`, non-world-writable) HPC project root
+    strictly above a caller-owned, non-symlink, `go-w` `run_root`, and *target_path* lies at/under `run_root`.
+
+    Refused by default (`allow_group_parents=False` in `site.json`). Even when enabled at install time via
+    `--allow-group-parents`, the following 7 threats remain unconditionally blocked:
+    1. Group-writable / setgid directory AT `run_root` or INSIDE `run_root` (`_is_strict_ancestor` is False).
+    2. Group-writable / setgid parent for any path OUTSIDE `run_root` (`_is_at_or_under` is False).
+    3. Caller-owned symlink inside `run_root` escaping to an external `2775` tree (`realpath` check fails `_is_at_or_under`).
+    4. `run_root` symlinked, owned by another user (`st_uid != caller_uid`), or itself `g+w`/`o+w` (`st_mode & 0o022`).
+    5. Non-setgid `0775` group-writable parent (`S_ISGID` absent).
+    6. Any world-writable (`0777` / `2777`) parent without sticky bit (`S_IWOTH` without `S_ISVTX`).
+    7. Any symlink in logical or physical ancestry owned by a user other than `root` or `caller_uid`.
+
+    Residual limit when `--allow-group-parents` is enabled: a member of the `setgid` parent directory's group
+    can rename `run_root` (or an intermediate directory under that parent) after checks run; native installs
+    read the job's config by path, so users should enable `--allow-group-parents` only when they trust the
+    members of that project group (`aimip doctor` warns naming the parent and its group).
+    """
+    if (ast_mode & stat.S_IWOTH) or not (ast_mode & stat.S_ISGID):
+        return False
+    logical_rr, phys_rr = _resolve_active_run_roots(
+        explicit_run_root, site_config_path=site_config_path
+    )
+    if not logical_rr:
+        return False
+    if os.path.lexists(logical_rr):
+        try:
+            rst = os.lstat(logical_rr)
+        except OSError:
+            return False
+        if (
+            stat.S_ISLNK(rst.st_mode)
+            or not stat.S_ISDIR(rst.st_mode)
+            or rst.st_uid != caller_uid
+            or (rst.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+        ):
+            return False
+    elif require_existing_run_root:
+        return False
+    for rr in (logical_rr, phys_rr):
+        if rr and _is_at_or_under(target_path, rr) and _is_strict_ancestor(ancestor, rr):
+            return True
+    return False
+
+
+def _is_allowed_setgid_project_ancestor(
+    ancestor: str,
+    target_path: str,
+    *,
+    ast_mode: int,
+    caller_uid: int,
+    explicit_run_root: str | None = None,
+    require_existing_run_root: bool = True,
+    allow_group_parents: bool | None = None,
+    site_config_path: str | None = None,
+) -> bool:
+    enabled = (
+        _site_allows_group_parents(site_config_path)
+        if allow_group_parents is None
+        else bool(allow_group_parents)
+    )
+    if not enabled:
+        return False
+    return _is_setgid_project_ancestor_shape(
+        ancestor,
+        target_path,
+        ast_mode=ast_mode,
+        caller_uid=caller_uid,
+        explicit_run_root=explicit_run_root,
+        require_existing_run_root=require_existing_run_root,
+        site_config_path=site_config_path,
+    )
+
+
+def _is_pytest_setgid_tmp_ancestor(
+    ancestor: str,
+    target_path: str,
+    *,
+    ast_mode: int,
+    caller_uid: int,
+) -> bool:
+    """Allow an ambient HPC `setgid` parent strictly above `install-native.sh`'s `0700` `aimip-pytest.*` root."""
+    raw_root = (os.environ.get("AIMIP_PYTEST_SETGID_TMP_ROOT") or "").strip().rstrip("/")
+    if not raw_root or not os.path.basename(raw_root).startswith("aimip-pytest."):
+        return False
+    if (ast_mode & stat.S_IWOTH) or not (ast_mode & stat.S_ISGID):
+        return False
+    try:
+        rst = os.lstat(raw_root)
+    except OSError:
+        return False
+    if (
+        stat.S_ISLNK(rst.st_mode)
+        or not stat.S_ISDIR(rst.st_mode)
+        or rst.st_uid != caller_uid
+        or (rst.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+    ):
+        return False
+    phys_root = os.path.realpath(raw_root).rstrip("/")
+    for rr in (raw_root, phys_root):
+        if rr and _is_at_or_under(target_path, rr) and _is_strict_ancestor(ancestor, rr):
+            return True
+    return False
+
+
+def find_group_writable_setgid_ancestors(path: str) -> list[tuple[str, str]]:
+    """Return `[(parent_dir, group_name), ...]` for non-sticky `setgid` group-writable ancestors above *path*."""
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    probes = [path]
+    try:
+        phys = os.path.realpath(path)
+        if phys and phys != path:
+            probes.append(phys)
+    except OSError:
+        pass
+    for start in probes:
+        cur = start
+        while True:
+            parent = os.path.dirname(cur)
+            if not parent or parent == cur or parent == "/":
+                break
+            cur = parent
+            if cur in seen or not os.path.lexists(cur):
+                continue
+            try:
+                ast = os.lstat(cur)
+            except OSError:
+                continue
+            if stat.S_ISLNK(ast.st_mode):
+                continue
+            if (
+                (ast.st_mode & stat.S_IWGRP)
+                and not (ast.st_mode & stat.S_ISVTX)
+                and (ast.st_mode & stat.S_ISGID)
+                and not (ast.st_mode & stat.S_IWOTH)
+            ):
+                seen.add(cur)
+                found.append((cur, _group_name(ast.st_gid)))
+    return found
+
+
+def check_ancestry(
+    path: str,
+    *,
+    caller_uid: int | None = None,
+    run_root: str | None = None,
+    allow_missing_parents: bool = False,
+    allow_group_parents: bool | None = None,
+    site_config_path: str | None = None,
+) -> None:
     """Verify no parent directory above *path* allows unprivileged rename/replacement.
 
     Directories listed in `site.json` `trusted_group_parents` are exempt when they match the MN5 layout; see
     `trusted_group_parents` above.
     """
     euid = os.geteuid() if caller_uid is None else caller_uid
-    trusted = trusted_group_parents()
+    trusted = trusted_group_parents(site_config_path)
+    agp_enabled = (
+        _site_allows_group_parents(site_config_path)
+        if allow_group_parents is None
+        else bool(allow_group_parents)
+    )
     cur = path
     while True:
         parent = os.path.dirname(cur)
         if not parent or parent == cur or parent == "/":
             break
         cur = parent
+        if allow_missing_parents and not os.path.lexists(cur):
+            continue
         try:
             ast = os.lstat(cur)
         except OSError as exc:
@@ -188,18 +415,44 @@ def check_ancestry(path: str, *, caller_uid: int | None = None) -> None:
                 )
             continue
 
-        if (ast.st_mode & (stat.S_IWGRP | stat.S_IWOTH)) and not (
-            ast.st_mode & stat.S_ISVTX
-        ):
-            if is_trusted_group_parent(cur, ast, trusted):
-                continue  # MN5 group directory listed in site.json (see trusted_group_parents)
+        if (ast.st_mode & stat.S_IWOTH) and not (ast.st_mode & stat.S_ISVTX):
             mode_str = stat.filemode(ast.st_mode)
             raise ValidationError(
                 f"a parent directory is writable by others without sticky bit ({mode_str}): {cur}"
             )
+        if (ast.st_mode & stat.S_IWGRP) and not (ast.st_mode & stat.S_ISVTX):
+            if is_trusted_group_parent(cur, ast, trusted):
+                continue  # MN5 group directory listed in site.json (see trusted_group_parents)
+            if _is_pytest_setgid_tmp_ancestor(cur, path, ast_mode=ast.st_mode, caller_uid=euid):
+                continue
+            shape_ok = _is_setgid_project_ancestor_shape(
+                cur,
+                path,
+                ast_mode=ast.st_mode,
+                caller_uid=euid,
+                explicit_run_root=run_root,
+                require_existing_run_root=not allow_missing_parents,
+                site_config_path=site_config_path,
+            )
+            if not (agp_enabled and shape_ok):
+                mode_str = stat.filemode(ast.st_mode)
+                hint = (
+                    " (if this is a trusted shared HPC project directory, re-run the installer with "
+                    "--allow-group-parents; see docs/installation.md)"
+                    if shape_ok
+                    else ""
+                )
+                raise ValidationError(
+                    f"a parent directory is writable by others without sticky bit ({mode_str}): {cur}{hint}"
+                )
 
 
-def check_trusted_run_dir(run_dir: str) -> str:
+def check_trusted_run_dir(
+    run_dir: str,
+    *,
+    run_root: str | None = None,
+    site_config_path: str | None = None,
+) -> str:
     """Verify *run_dir* and its control files are caller-owned, non-symlinked, and non-group/world-writable."""
     check_safe_path(run_dir)
     d = run_dir.rstrip("/") or "/"
@@ -243,7 +496,7 @@ def check_trusted_run_dir(run_dir: str) -> str:
                 f"{fpath} is group- or world-writable ({mode_str}) — fix with: chmod go-w {fpath}"
             )
 
-    check_ancestry(d, caller_uid=euid)
+    check_ancestry(d, caller_uid=euid, run_root=run_root, site_config_path=site_config_path)
     try:
         phys = os.path.realpath(d)
     except OSError as exc:
@@ -251,15 +504,24 @@ def check_trusted_run_dir(run_dir: str) -> str:
     if not os.path.isdir(phys):
         raise ValidationError(f"cannot resolve {d}")
     if phys != d:
-        check_ancestry(phys, caller_uid=euid)
+        check_ancestry(phys, caller_uid=euid, run_root=run_root, site_config_path=site_config_path)
 
     return d
 
 
-def is_trusted_run_dir(run_dir: str) -> bool:
+def is_trusted_run_dir(
+    run_dir: str,
+    *,
+    run_root: str | None = None,
+    site_config_path: str | None = None,
+) -> bool:
     """Return True when *run_dir* passes `check_trusted_run_dir` without raising."""
     try:
-        check_trusted_run_dir(run_dir)
+        check_trusted_run_dir(
+            run_dir,
+            run_root=run_root,
+            site_config_path=site_config_path,
+        )
         return True
     except (ValidationError, ConfigError):
         return False
@@ -552,13 +814,46 @@ def read_pid_start_id(pid: int) -> str | None:
     return None
 
 
+def current_local_host() -> str:
+    """Return the active host node name (`$AIMIP_HOST_NODE` from wrapper or `os.uname().nodename`)."""
+    env_node = (os.environ.get("AIMIP_HOST_NODE") or "").strip()
+    if env_node:
+        return env_node
+    try:
+        node = os.uname().nodename.strip()
+    except AttributeError:
+        import socket
+
+        node = socket.gethostname().strip()
+    return node or "unknown"
+
+
+def read_local_launch_host(run_dir: str, local_pid: int) -> str | None:
+    """Return the `local_host` recorded in `<run_dir>/submit-intent.json` for *local_pid*, if present."""
+    intent_path = os.path.join(run_dir, "submit-intent.json")
+    if not os.path.isfile(intent_path) or os.path.islink(intent_path):
+        return None
+    try:
+        with open(intent_path, encoding="utf-8") as fh:
+            intent = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(intent, dict) or intent.get("local_pid") != local_pid:
+        return None
+    raw_host = intent.get("local_host")
+    if isinstance(raw_host, str) and raw_host.strip():
+        return raw_host.strip()
+    return None
+
+
 def inspect_local_process(run_dir: str, local_pid: int) -> tuple[bool, int | None, str | None]:
     """Verify whether *local_pid* for *run_dir* is still alive and matches its recorded start identity and session group.
 
     Returns `(alive, verified_pgid, reason)` where `reason` is:
     - `None`: process is alive and both `local_start_id` and `local_pgid` are present and match the live process
-    - `"not_found"`: process has exited or is a zombie
-    - `"reused_pid"`: recorded start identity (or UID) disagrees with the live process
+    - `"not_found"`: process has exited or is a zombie on its recorded launch host
+    - `"reused_pid"`: recorded start identity (or UID) disagrees with the live process on its launch host
+    - `"different_host:<host>"`: process was launched on another host, so this host's PID table cannot verify exit
     - `"unverified_identity"`: process is alive on this UID, but recorded or live start identity / session group cannot be verified
     - `"invalid_pid"`: `local_pid <= 1`
     """
@@ -567,6 +862,7 @@ def inspect_local_process(run_dir: str, local_pid: int) -> tuple[bool, int | Non
 
     recorded_pgid: int | None = None
     recorded_start_id: str | None = None
+    recorded_host: str | None = None
     intent_path = os.path.join(run_dir, "submit-intent.json")
     if os.path.isfile(intent_path) and not os.path.islink(intent_path):
         try:
@@ -579,8 +875,14 @@ def inspect_local_process(run_dir: str, local_pid: int) -> tuple[bool, int | Non
                 raw_start = intent.get("local_start_id")
                 if isinstance(raw_start, str) and raw_start.strip():
                     recorded_start_id = raw_start.strip()
+                raw_host = intent.get("local_host")
+                if isinstance(raw_host, str) and raw_host.strip():
+                    recorded_host = raw_host.strip()
         except (OSError, json.JSONDecodeError):
             pass
+
+    if recorded_host is not None and recorded_host != current_local_host():
+        return True, None, f"different_host:{recorded_host}"
 
     try:
         os.kill(local_pid, 0)
@@ -634,7 +936,7 @@ def submit_run(
     if not run_dir:
         raise ConfigError("usage: aimip submit <run-dir>")
     check_safe_path(run_dir)
-    d = check_trusted_run_dir(run_dir)
+    d = check_trusted_run_dir(run_dir, site_config_path=site_config_path)
 
     sbatch_src = f"{d}/job.sbatch"
     if os.path.islink(sbatch_src) or not os.path.isfile(sbatch_src):
@@ -645,7 +947,22 @@ def submit_run(
     lock_fd = _acquire_run_submit_lock(d)
     try:
         if os.path.lexists(f"{d}/slurm.jobid") or os.path.lexists(f"{d}/local.pid"):
-            raise ConfigError("already submitted")
+            rname = os.path.basename(d.rstrip("/")) or d
+            state_note = ""
+            try:
+                from .status import get_run_status
+
+                st_cur = str(
+                    get_run_status(d, site_config_path=site_config_path).get("state") or ""
+                ).strip()
+                if st_cur:
+                    state_note = f" (state={st_cur})"
+            except Exception:
+                state_note = ""
+            raise ConfigError(
+                f"already submitted{state_note}; check `aimip status {rname}`, or if the run finished, "
+                f"timed out, failed, or was cancelled, prepare a replacement with `aimip run ... --name {rname} --replace`"
+            )
 
         prefix = _resolve_submit_prefix(playground_dir)
         site_cfg = load_site_config(site_config_path)
@@ -859,10 +1176,14 @@ def submit_run(
             except OSError as exc:
                 raise ConfigError(f"cannot open {log_path}: {exc}") from exc
 
+            launch_host = current_local_host()
             write_in_trusted_dir(
                 d,
                 "submit-intent.json",
-                json.dumps({"state": "submitting_local", "run_dir": d, "user": caller_user}, indent=2),
+                json.dumps(
+                    {"state": "submitting_local", "run_dir": d, "user": caller_user, "local_host": launch_host},
+                    indent=2,
+                ),
             )
             with os.fdopen(log_fd, "wb") as log_fh:
                 try:
@@ -913,6 +1234,7 @@ def submit_run(
                         "state": "submitted_local",
                         "run_dir": d,
                         "user": caller_user,
+                        "local_host": launch_host,
                         "local_pid": local_pid_int,
                         "local_pgid": local_pgid,
                         "local_start_id": local_start_id,

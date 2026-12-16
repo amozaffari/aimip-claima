@@ -239,8 +239,9 @@ How the times work:
   `--steps` would fit.
 
 The files are called `output_<frequency>.nc` (`output_daily.nc`, `output_6h.nc`; a second daily file is
-`output_daily_2.nc`). aimip-claima checks the variable names when it plans the run and suggests the closest ones
-for a typing error. For the ACE models it also accepts the quantities `fme` derives (`total_water_path`,
+`output_daily_2.nc`). Unknown variable names are rejected when planning or preparing the run: the error names the
+model, the unknown variable (with close matches for a typing error) and `aimip show <model> --variables`. For the ACE
+models `--output` also accepts the quantities `fme` derives (`total_water_path`,
 `windspeed_at_10m`, …), which are written when the model has their inputs; if one is not, aimip-claima warns at the
 end of the job (`output file output_daily.nc without X`) and records it in `aimip-manifest.json` (`outputs_check`).
 In a settings file, list the outputs under `outputs:`:
@@ -277,6 +278,9 @@ expected time, at least 20–45 minutes, at most the site limit, usually 12 hour
 |---|---|
 | ACE and SamudrACE models | about 4 minutes per member |
 | DLESyM | about 40 seconds per member |
+| ArchesClimate-SSP / MD-1.5 | under 30 seconds |
+| Samudra-OM4 | about 18 seconds |
+| CAMulator / cBottle-3d / Spherical DYffusion | about 2.5–3 minutes per member |
 | ArchesWeather / ArchesWeatherGen | about 7 / 28 minutes per member |
 
 A run that does not fit in one job must be split into segments, each continued from the previous one (next recipe).
@@ -324,7 +328,7 @@ Make the states by spinning up from different dates to a common date (the usual 
 variability):
 
 ```bash
-aimip ic spin -m ace2-era5 --from 1979-01-01,1979-02-01,1979-03-01 --to 1979-03-02 --out /big/disk/aimip-runs/spin --submit
+aimip ic spin -m ace2-era5 --from 1979-01-01,1979-02-01,1979-03-01 --to 1979-03-02 --out /big/disk/aimip-runs/spin
 aimip submit /big/disk/aimip-runs/spin      # one job runs the three spin-ups
 aimip status /big/disk/aimip-runs/spin      # wait for "Spin members: 3/3 completed"
 aimip collect /big/disk/aimip-runs/spin --out /big/disk/aimip-runs/ic-19790302.nc
@@ -379,6 +383,9 @@ aimip run ace2-era5 --start 1979-01-01 --steps 8 --name first-local --local
 
 The model runs at once in your terminal; `aimip summary first-local` works as before. With the `local` site preset,
 `aimip submit` starts a prepared run in the background instead (its log is `local-run.log` in the run directory).
+By default `fme` runs require a usable GPU and refuse silent CPU fallback: for local CPU checks, set
+`FME_FORCE_CPU=1` to run on CPU unconditionally, or `AIMIP_ALLOW_CPU_FALLBACK=1` to use a GPU when available and fall
+back to CPU only when no usable GPU or compatible CUDA driver is present.
 
 ### Running on a cluster
 
@@ -389,7 +396,8 @@ aimip run ace2-era5 --start 1979-01-01 --length 5y --name era5-5y \
     --partition gpu-long --account otherproject --time 06:00:00 --gres gpu:a100:1
 ```
 
-Also `--cpus-per-task`, `--mem` and `--job-name`. aimip-claima writes the job script itself and `aimip submit` sends only
+Also `--gpus`, `--gpus-per-node` (each GPU flag replaces the preset's GPU directive, such as `lumi`'s default
+`gpus_per_node="1"`), `--cpus-per-task`, `--mem` and `--job-name`. aimip-claima writes the job script itself and `aimip submit` sends only
 scripts that aimip-claima wrote: to change a setting, prepare the run again instead of editing `job.sbatch`. More on job
 scripts, wall time and paths: [slurm-and-paths.md](slurm-and-paths.md).
 
@@ -423,7 +431,7 @@ aimip lora scale /big/disk/aimip-runs/lora/my_ckpt.tar --alpha 0.5 --out /big/di
 aimip run ace2-era5 --start 1979-01-01 --length 1y --lora /big/disk/aimip-runs/lora/my_ckpt_a05.tar --name lora-a05
 ```
 
-`--lora` replaces the model's checkpoint with yours (the ACE and SamudrACE models only); `lora scale` writes a copy
+`--lora` replaces the model's checkpoint with yours (the eight uncoupled ACE models only; coupled SamudrACE models are not supported); `lora scale` writes a copy
 with another strength (`--alpha 0` switches the LoRA off). Checkpoints are Python pickles: load only checkpoints
 from a source you trust. Your own files (`--ic`, `--lora`) must be inside your run root or the installation
 ([paths](slurm-and-paths.md#paths)).
@@ -496,4 +504,4 @@ A monthly file of `ace2-era5` takes about 16 MB per member and month.
 | `aimip chat`, `aimip ui`, `aimip mcp`, `aimip approve` | the assistant, the web interface, the MCP server, approvals ([console.md](console.md)) |
 | `aimip completion bash` | tab completion for your shell |
 
-Every command accepts `--json` for scripts: the result is printed as one JSON object.
+Every non-interactive command (all except `chat`, `ui` and `mcp`) accepts `--json` for scripts: the result is printed as one JSON object.
