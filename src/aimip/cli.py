@@ -130,11 +130,6 @@ def _add_slurm_args(parser: argparse.ArgumentParser) -> None:
         "(MN5 refuses --mem and gives memory per core).",
     )
     slurm_grp.add_argument(
-        "--qos",
-        default=None,
-        help="SLURM QoS override (defaults to site.json sbatch.qos; '' or 'none' omits --qos).",
-    )
-    slurm_grp.add_argument(
         "--constraint",
         default=None,
         help="SLURM node constraint override (defaults to site.json sbatch.constraint; '' or 'none' omits --constraint).",
@@ -1483,9 +1478,8 @@ def _cmd_site_init(args: argparse.Namespace) -> int:
         else:
             gpu_tok = f"gres={cfg.gres or '<none>'}"
         print(
-            f"SLURM defaults: partition={cfg.partition or '<none>'}"
-            + (f" qos={cfg.qos}" if cfg.qos else "")
-            + f" account={cfg.account or '<none>'} "
+            f"SLURM defaults: partition={cfg.partition or '<none>'} "
+            f"account={cfg.account or '<none>'} "
             f"{gpu_tok} cpus={cfg.cpus_per_task} mem={cfg.mem or '<none>'} max_time={cfg.max_time}{extra}"
         )
     print(f"Run root:       {cfg.run_root}")
@@ -1525,9 +1519,8 @@ def _cmd_site_show(args: argparse.Namespace) -> int:
         else:
             gpu_tok = f"gres={cfg.gres or '<none>'}"
         print(
-            f"SLURM defaults: partition={cfg.partition or '<none>'}"
-            + (f" qos={cfg.qos}" if cfg.qos else "")
-            + f" account={cfg.account or '<none>'} "
+            f"SLURM defaults: partition={cfg.partition or '<none>'} "
+            f"account={cfg.account or '<none>'} "
             f"{gpu_tok} cpus={cfg.cpus_per_task} mem={cfg.mem or '<none>'} max_time={cfg.max_time}{extra}"
         )
     print(f"Run root:       {cfg.run_root}")
@@ -2146,9 +2139,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_site_init.add_argument(
         "--mem", default=None, help="Override SLURM --mem ('' or 'none' omits --mem)."
-    )
-    p_site_init.add_argument(
-        "--qos", default=None, help="Override SLURM --qos ('' or 'none' omits --qos)."
     )
     p_site_init.add_argument(
         "--constraint", default=None, help="Override SLURM --constraint ('' or 'none' omits --constraint)."
