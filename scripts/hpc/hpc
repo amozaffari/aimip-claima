@@ -1,0 +1,1110 @@
+#!/bin/bash
+# hpc: drive MareNostrum 5 from the local machine (sync code, submit and watch jobs, pull logs,
+# search the esarchive). Works the same for a person, a CI job or any coding agent.
+#
+#   scripts/hpc/hpc push [--dry-run] (--all | PATH...)
+#   scripts/hpc/hpc submit [-A acct] [-q queue|debug|long|interactive] [-t time] [-J name] [--force] [--approved] [--dry-run] [JOB | SCRIPT] [ARGS...]
+#   scripts/hpc/hpc waiver start --task TEXT --jobs N [--until WHEN] [--max-time T] [--max-nodes N] [--account A[,B]]
+#   scripts/hpc/hpc waiver [status] | end [--reason TEXT] | list [--all]
+#   scripts/hpc/hpc status [JOBID | --all] [-n LINES]
+#   scripts/hpc/hpc wait JOBID [--max SECONDS]   # block until the job ends, at most SECONDS
+#   scripts/hpc/hpc cancel JOBID...
+#   scripts/hpc/hpc pull [--force] [logs | wandb | all | PATH...]   # PATH: relative to the remote repo
+#   scripts/hpc/hpc run 'COMMAND'        # on a login node, from the remote repo root
+#   scripts/hpc/hpc transfer 'COMMAND'   # on the transfer node (esarchive is mounted only there)
+#   scripts/hpc/hpc host                 # print the login node that answers
+#   scripts/hpc/hpc config [--raw]       # check the config files and print the settings in effect
+#
+# Settings come from two files: ~/.config/skills4mn5/user.yaml (you: username, SSH, allocations,
+# storage, preferences; HPC_USER_CONFIG overrides the path) and scripts/hpc/project.yaml (this
+# project, committed; HPC_PROJECT_CONFIG). Templates: user.example.yaml, project.example.yaml.
+# Options may come before or after the positional arguments. `hpc --readonly CMD`,
+# HPC_READONLY=1 or preferences.readonly blocks push, submit, cancel and pull --force, and allows
+# only read-only commands in run/transfer. Lines of the form KEY=value on stdout (HOST=, JOBID=,
+# LOG_OUT=, ...) are meant for scripts and agents to parse; progress and warnings go to stderr.
+# A waiver is the user's approval to submit a task's jobs within limits without asking for each
+# one; it always ends (time, job budget or `waiver end`). Waivers and the jobs submitted under them
+# are recorded in ~/.local/state/skills4mn5/waivers.log (HPC_WAIVER_LOG overrides the path).
+set -euo pipefail
+
+HPC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+USER_CONFIG="${HPC_USER_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/skills4mn5/user.yaml}"
+PROJECT_CONFIG="${HPC_PROJECT_CONFIG:-$HPC_DIR/project.yaml}"
+
+die() { echo "hpc: $*" >&2; exit 1; }
+note() { echo "hpc: $*" >&2; }
+
+usage() { awk 'NR > 1 && !/^#/ {exit} NR > 1 {sub(/^# ?/, ""); print}' "${BASH_SOURCE[0]}"; exit "${1:-0}"; }
+
+# Flatten the YAML subset used by the config files (2-space maps, scalars, [a, b] and "- a"
+# lists, comments) into lines "<pre>a.b.c=value"; a list gives one line per item under one key.
+YAML_AWK='
+function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+function unq(s) {
+    s = trim(s)
+    if (s ~ /^".*"$/ || s ~ /^\047.*\047$/) s = substr(s, 2, length(s) - 2)
+    return s
+}
+function nocomment(s,   i, c, q) {
+    q = ""
+    for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (q != "") { if (c == q) q = "" }
+        else if (c == "\"" || c == "\047") q = c
+        else if (c == "#" && (i == 1 || substr(s, i - 1, 1) ~ /[ \t]/)) return substr(s, 1, i - 1)
+    }
+    return s
+}
+function bad(msg) { printf "hpc: %s line %d: %s\n", FILENAME, FNR, msg > "/dev/stderr"; err = 1; exit 1 }
+function path(   p, i) { p = pre key[1]; for (i = 2; i <= depth; i++) p = p "." key[i]; return p }
+{
+    if ($0 ~ /^[ ]*\t/) bad("tabs are not allowed for indentation")
+    line = nocomment($0)
+    if (line ~ /^[ \t]*$/) next
+    match(line, /^ */); ind = RLENGTH; s = trim(substr(line, ind + 1))
+    if (s == "-" || substr(s, 1, 2) == "- ") {
+        while (depth > 0 && indent[depth] > ind) depth--
+        if (depth == 0) bad("list item without a key")
+        v = unq(substr(s, 2))
+        if (v ~ /^[A-Za-z0-9_.-]+:( |$)/) bad("lists of maps are not supported")
+        if (v != "") print path() "=" v
+        next
+    }
+    while (depth > 0 && indent[depth] >= ind) depth--
+    c = index(s, ":")
+    if (c == 0 || (c < length(s) && substr(s, c + 1, 1) != " ")) bad("expected \"key: value\"")
+    depth++; key[depth] = unq(substr(s, 1, c - 1)); indent[depth] = ind
+    v = trim(substr(s, c + 1))
+    if (v == "") next
+    if (v ~ /^[|>]/) bad("block scalars (| or >) are not supported")
+    if (v ~ /^\[/) {
+        if (v !~ /\]$/) bad("unclosed [ list")
+        n = split(substr(v, 2, length(v) - 2), items, ",")
+        for (i = 1; i <= n; i++) if (unq(items[i]) != "") print path() "=" unq(items[i])
+    } else print path() "=" unq(v)
+    depth--
+}'
+# User settings first, then user.yaml's projects.<name>.* overrides as project.*, then the
+# project's own keys that were not overridden (a list is overridden as a whole)
+MERGE_AWK='
+FILENAME == ARGV[1] {
+    if (index($0, ov) == 1) { l = "project." substr($0, length(ov) + 1); k = l; sub(/=.*/, "", k); over[k] = 1; o[++n] = l }
+    else if ($0 != "" && index($0, "projects.") != 1) u[++m] = $0
+    next
+}
+{ k = $0; sub(/=.*/, "", k); if ($0 != "" && !(k in over)) p[++q] = $0 }
+END { for (i = 1; i <= m; i++) print u[i]; for (i = 1; i <= n; i++) print o[i]; for (i = 1; i <= q; i++) print p[i] }'
+UCFG=""; PCFG=""
+if [ -f "$USER_CONFIG" ]; then UCFG="$(awk -v pre= "$YAML_AWK" "$USER_CONFIG")" || exit 1; fi
+if [ -f "$PROJECT_CONFIG" ]; then PCFG="$(awk -v pre=project. "$YAML_AWK" "$PROJECT_CONFIG")" || exit 1; fi
+PNAME="$(printf '%s\n' "$PCFG" | awk '!f && index($0, "project.name=") == 1 {print substr($0, 14); f = 1}')"
+CFG="$(awk -v ov="projects.$PNAME." "$MERGE_AWK" <(printf '%s\n' "$UCFG") <(printf '%s\n' "$PCFG"))"
+
+# cfg KEY [DEFAULT]: first value of a dotted key. cfg_list KEY: all values, space separated.
+# cfg_keys PREFIX: names of the entries of a map, in file order.
+cfg() {
+    local v
+    v="$(printf '%s\n' "$CFG" | awk -v k="$1=" '!f && index($0, k) == 1 {print substr($0, length(k) + 1); f = 1}')"
+    printf '%s\n' "${v:-${2:-}}"
+}
+cfg_list() {
+    printf '%s\n' "$CFG" | awk -v k="$1=" 'index($0, k) == 1 {printf "%s%s", sep, substr($0, length(k) + 1); sep = " "} END {print ""}'
+}
+cfg_keys() {
+    printf '%s\n' "$CFG" | awk -v p="$1." 'index($0, p) == 1 {r = substr($0, length(p) + 1); sub(/[.=].*/, "", r); if (!(r in seen)) {seen[r] = 1; print r}}'
+}
+is_true() { case "$1" in true|yes|on|1) return 0 ;; *) return 1 ;; esac; }
+
+# {user} and {<storage name>} in any value: the username and storage.<name>.path from user.yaml
+expand_placeholders() {
+    local s="$CFG" n v
+    v="$(cfg user)"; [ -z "$v" ] || s="${s//\{user\}/$v}"
+    CFG="$s"
+    for n in $(cfg_keys storage); do
+        v="$(cfg "storage.$n.path")"; [ -z "$v" ] || s="${s//\{$n\}/$v}"
+    done
+    CFG="$s"
+}
+expand_placeholders
+
+HPC_HOSTS="$(cfg_list ssh.login_hosts)"
+HPC_TRANSFER_HOST="$(cfg ssh.transfer_host)"
+HPC_CONNECT_TIMEOUT="$(cfg ssh.connect_timeout 15)"
+HPC_REMOTE_REPO="$(cfg project.remote_repo)"
+REPO="$(cfg project.local_repo)"; REPO="${REPO:-$(cd "$HPC_DIR/../.." && pwd)}"
+HPC_LOGS_DIR="$(cfg project.logs_dir logs)"
+HPC_WANDB_DIR="$(cfg project.wandb_dir wandb)"
+HPC_PUSH_EXCLUDES="$(cfg_list project.push_exclude)"
+[ -n "$HPC_PUSH_EXCLUDES" ] || HPC_PUSH_EXCLUDES='__pycache__/ *.pyc .git/ .venv/ wandb/ logs/ outputs/ *.zarr *.nc *.npy *.pt *.ckpt .DS_Store'
+HPC_USER="$(cfg user)"
+HPC_PARTITION="$(cfg project.partition "$(cfg slurm.partition acc)")"
+HPC_DEBUG_MAX_MIN="$(cfg slurm.debug_max_minutes 120)"
+HPC_INTERACTIVE_MAX_MIN="$(cfg slurm.interactive_max_minutes 120)"
+HPC_DEFAULT_JOB="$(cfg project.default_job)"
+# Project's usual account, else the user's default
+HPC_ACCOUNT="$(cfg project.account "$(cfg allocations.default)")"
+HPC_RECENT_HOURS="$(cfg preferences.dedupe_hours 6)"
+HPC_WAIT_MAX="$(cfg preferences.wait_max_seconds 100)"
+HPC_COPY_GB="$(cfg preferences.ask_before.copy_gb 50)"
+HPC_ASK_HOURS="$(cfg preferences.ask_before.hours 2)"
+HPC_ASK_NODES="$(cfg preferences.ask_before.nodes 1)"
+HPC_WAIVER_MAX_DAYS="$(cfg preferences.waiver_max_days 183)"
+WAIVER_LOG="${HPC_WAIVER_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/skills4mn5/waivers.log}"
+if is_true "$(cfg preferences.readonly false)"; then HPC_READONLY=1; fi
+for v in HPC_CONNECT_TIMEOUT HPC_DEBUG_MAX_MIN HPC_INTERACTIVE_MAX_MIN HPC_RECENT_HOURS HPC_WAIT_MAX HPC_COPY_GB \
+    HPC_ASK_HOURS HPC_ASK_NODES HPC_WAIVER_MAX_DAYS; do
+    [[ "${!v}" =~ ^[0-9]+$ ]] || die "config: $v must be a whole number, got '${!v}'"
+done
+
+SSH_OPTS=(-o ConnectTimeout="$HPC_CONNECT_TIMEOUT" -o BatchMode=yes)
+
+# Both config files must exist; settings without a default must be set (project.* keys in
+# project.yaml, the rest in user.yaml) and project paths fully resolved
+need_files() {
+    [ -f "$USER_CONFIG" ] ||
+        die "no user settings at $USER_CONFIG: create it from $HPC_DIR/user.example.yaml (or run the hpc-setup skill)"
+    [ -f "$PROJECT_CONFIG" ] ||
+        die "no project settings at $PROJECT_CONFIG: create it from $HPC_DIR/project.example.yaml (or run the hpc-setup skill)"
+}
+need() {
+    local k v missing=()
+    need_files
+    for k in "$@"; do
+        v="$(cfg "$k")"
+        if [ -z "$v" ]; then
+            case "$k" in project.*) missing+=("${k#project.} (project.yaml)") ;; *) missing+=("$k (user.yaml)") ;; esac
+        elif [[ "$v" == *"{"*"}"* ]]; then
+            die "${k#project.}=$v: no storage area named $(echo "$v" | sed 's/.*{\([^}]*\)}.*/\1/') (or no user) in $USER_CONFIG"
+        fi
+    done
+    [ ${#missing[@]} -eq 0 ] || die "not configured: ${missing[*]} (or run the hpc-setup skill)"
+}
+
+# Job filters: the configured user, else whoever the SSH alias logs in as (sacct's own default)
+squeue_user() { if [ -n "$HPC_USER" ]; then echo "-u $HPC_USER"; else echo "--me"; fi; }
+sacct_user() { if [ -n "$HPC_USER" ]; then echo "-u $HPC_USER"; fi; }
+
+# Remote path for a repo-relative setting (absolute values are kept as they are)
+remote_path() {
+    case "$1" in /*) printf '%q' "$1" ;; *) printf '%q/%q' "$HPC_REMOTE_REPO" "${1%/}" ;; esac
+}
+
+# Queues per account: allocations.accounts.<acct>.debug_queue / long_queue, else
+# slurm.debug_queue, else the MN5 naming <partition>_debug and <partition>_bsces (department),
+# <partition>_ehpc (ehpc) or <partition>_resa (cns). A configured queue is used only if it
+# belongs to the partition in effect (MN5 queues are named <partition>_...), so a project with
+# `partition: gp` does not land in the user's acc_* queues.
+acct() { cfg "allocations.accounts.$1.$2" "${3:-}"; }
+in_partition() { [ -n "$1" ] && [[ "$1" == "$2"_* ]]; }
+# Account type: allocations.accounts.<acct>.type, else from the name (ehpc*, cns*), else department
+acct_type() {
+    local t; t="$(acct "$1" type)"
+    if [ -n "$t" ]; then echo "$t"
+    else case "$1" in ehpc*) echo ehpc ;; cns*) echo cns ;; *) echo department ;; esac; fi
+}
+debug_queue() {
+    local part q
+    part="$(acct "$1" partition "$HPC_PARTITION")"
+    q="$(acct "$1" debug_queue)"; in_partition "$q" "$part" || q="$(cfg slurm.debug_queue)"
+    in_partition "$q" "$part" || q="${part}_debug"
+    echo "$q"
+}
+# Interactive queue (MN5 <partition>_interactive): runs on the login nodes, short and small jobs only.
+# Process limit: gp_interactive 32, acc_interactive 40 (slurm.interactive_max_procs overrides)
+interactive_queue() {
+    local part; part="$(acct "$1" partition "$HPC_PARTITION")"
+    acct "$1" interactive_queue "$(cfg slurm.interactive_queue "${part}_interactive")"
+}
+interactive_max_procs() {
+    local part def; part="$(acct "$1" partition "$HPC_PARTITION")"
+    case "$part" in gp) def=32 ;; acc) def=40 ;; *) def="" ;; esac
+    cfg slurm.interactive_max_procs "$def"
+}
+# -q / jobs.<name>.queue: the keywords debug, long and interactive name the account's queue;
+# anything else is a QoS name used as is
+resolve_queue() {
+    case "$2" in
+        debug) debug_queue "$1" ;;
+        long) long_queue "$1" ;;
+        interactive) interactive_queue "$1" ;;
+        *) echo "$2" ;;
+    esac
+}
+long_queue() {
+    local part q
+    part="$(acct "$1" partition "$HPC_PARTITION")"; q="$(acct "$1" long_queue)"
+    if in_partition "$q" "$part"; then echo "$q"; return; fi
+    case "$(acct_type "$1")" in
+        ehpc) echo "${part}_ehpc" ;;
+        cns) echo "${part}_resa" ;;
+        *) echo "${part}_bsces" ;;
+    esac
+}
+
+# Job entry (under `jobs`) whose script is $1, if any
+job_for_script() {
+    local j
+    for j in $(cfg_keys project.jobs); do
+        [ "$(cfg "project.jobs.$j.script")" = "$1" ] && { echo "$j"; return; }
+    done
+    return 0
+}
+
+# First login node in HPC_HOSTS that accepts a connection within the timeout
+HOST=""
+pick_host() {
+    [ -n "$HOST" ] && return
+    need ssh.login_hosts
+    local h
+    for h in $HPC_HOSTS; do
+        if ssh "${SSH_OPTS[@]}" "$h" true 2>/dev/null; then
+            HOST="$h"
+            echo "HOST=$HOST"
+            return
+        fi
+        note "$h did not answer within ${HPC_CONNECT_TIMEOUT}s, trying the next host"
+    done
+    die "no login node answered (tried: $HPC_HOSTS)"
+}
+
+# MN5 prints module-load banners on stderr at every login; drop them, keep real errors
+BANNER='^load |^Set INTEL|^CPLUS_INCLUDE_PATH|Loads storage'
+quiet() {
+    local rc
+    { "$@" 2>&1 1>&3 3>&- | { grep -v -E "$BANNER" || true; } >&2; rc=${PIPESTATUS[0]}; } 3>&1
+    return "$rc"
+}
+
+remote() { pick_host; quiet ssh "${SSH_OPTS[@]}" "$HOST" "$@"; }
+
+# Remote shell snippet that sets $f to the .out log of job $1 (or the newest log without $1):
+# the job's StdOut as SLURM recorded it, else <jobid>.out or *<non-digit><jobid>.out in the logs dir
+find_log() {
+    local logs
+    logs="$(remote_path "$HPC_LOGS_DIR")"
+    if [ -n "${1:-}" ]; then
+        echo "f=\$(sacct -j $1 -X -n -P --expand-patterns -o StdOut 2>/dev/null | head -1);
+            [ -f \"\$f\" ] || f=\$(scontrol show job -o $1 2>/dev/null | sed -n 's/.* StdOut=\([^ ]*\).*/\1/p');
+            [ -f \"\$f\" ] || f=\$(ls -t $logs/$1.out $logs/*[!0-9]$1.out $logs/*/$1.out $logs/*/*[!0-9]$1.out 2>/dev/null | head -1)"
+    else
+        echo "f=\$(ls -t $logs/*.out $logs/*/*.out 2>/dev/null | head -1)"
+    fi
+}
+
+# SLURM time limit (MM, MM:SS, HH:MM:SS, D-HH, D-HH:MM, D-HH:MM:SS) -> minutes
+to_minutes() {
+    local t="$1" d=0 h=0 m=0 s=0 IFS=:
+    local -a f
+    if [[ "$t" == *-* ]]; then
+        d="${t%%-*}"; t="${t#*-}"
+        read -r -a f <<< "$t"
+        h="${f[0]:-0}"; m="${f[1]:-0}"; s="${f[2]:-0}"
+    else
+        read -r -a f <<< "$t"
+        case "${#f[@]}" in
+            1) m="${f[0]}" ;;
+            2) m="${f[0]}"; s="${f[1]}" ;;
+            *) h="${f[0]}"; m="${f[1]}"; s="${f[2]}" ;;
+        esac
+    fi
+    echo $(( 10#$d * 1440 + 10#$h * 60 + 10#$m + (10#$s > 0 ? 1 : 0) ))
+}
+
+# Value of an #SBATCH option in a local script (first match), in any of the forms sbatch takes:
+# --key=value, --key value, -k value, -kvalue. $2 = long name, $3 = short letter
+sbatch_directive() {
+    sed -n -E "s/^#SBATCH[[:space:]]+(--$2([=[:space:]]+)|-$3[=[:space:]]*)([^[:space:]#]+).*/\3/p" "$1" | head -1
+}
+
+# Fill the SLURM filename patterns we can know locally: %x (job name), %u (user) and, once the
+# job id is known, %j and %A. $1 = pattern, $2 = job name, $3 = job id (optional)
+fill_log() {
+    local s
+    s="$(replace_all "$1" %x "$2")"
+    [ -z "$HPC_USER" ] || s="$(replace_all "$s" %u "$HPC_USER")"
+    if [ -n "${3:-}" ]; then s="$(replace_all "$s" %j "$3")"; s="$(replace_all "$s" %A "$3")"; fi
+    printf '%s\n' "$s"
+}
+# Literal replacement of every $2 in $1 by $3 (${s//p/r} treats quotes and & differently
+# across bash versions)
+replace_all() {
+    local s="$1" out=""
+    while [[ "$s" == *"$2"* ]]; do out="$out${s%%"$2"*}$3"; s="${s#*"$2"}"; done
+    printf '%s' "$out$s"
+}
+
+# Path given on the command line (relative to the current directory or to the repo root, or
+# absolute) -> path relative to the repo root; "." for the root itself
+repo_rel() {
+    local p="$1" base a dir name f r
+    for base in "$PWD" "$REPO"; do
+        case "$p" in /*) a="$p" ;; *) a="$base/$p" ;; esac
+        [ -e "$a" ] || [ -L "$a" ] || continue
+        if [ -d "$a" ] && [ ! -L "$a" ]; then dir="$a"; name=""
+        else dir="$(dirname "$a")"; name="$(basename "$a")"; fi
+        for f in -L -P; do
+            r="$(cd "$REPO" && pwd $f)"; a="$(cd "$dir" && pwd $f)${name:+/$name}"
+            case "$a" in "$r") echo .; return ;; "$r"/*) echo "${a#"$r"/}"; return ;; esac
+        done
+        die "not inside the repo ($REPO): $p"
+    done
+    die "no such path: $p"
+}
+
+# HPC_READONLY=1 blocks everything that changes MN5: run less trusted agents with it set
+guard_write() {
+    [ "${HPC_READONLY:-0}" = 1 ] && die "$1 is blocked: read-only mode (hpc --readonly, HPC_READONLY=1 or preferences.readonly)"
+    return 0
+}
+
+# Read-only mode for run/transfer: an allowlist. The command line is split (respecting quotes)
+# into simple commands at ; & | ( ) and newlines; each must start with a command from
+# RO_COMMANDS (after variable assignments, shell keywords and the timeout/xargs/env/nice
+# prefixes), with the per-command checks below. Command and process substitution and
+# redirection to anything but /dev/null or another descriptor are refused.
+RO_COMMANDS=' ls cat head tail wc du df stat file grep egrep fgrep zgrep zcat bzcat xzcat sort uniq
+ cut tr paste column nl tac rev comm join awk sed find echo printf pwd cd date whoami id hostname
+ which type true false test [ [[ sleep seq basename dirname readlink realpath md5sum sha1sum
+ sha256sum diff cmp printenv free uptime ps nvidia-smi squeue sacct sinfo sstat sprio scontrol
+ bsc_quota bsc_acct ncdump hsmFileState dtq git '
+READONLY_AWK='
+function no(m) { print m; exit }
+function word() { if (w != "") words[++nw] = w; w = "" }
+function segment(   i, c, j, a, nargs) {
+    word()
+    i = 1
+    while (i <= nw) {
+        c = words[i]
+        if (c ~ /^[A-Za-z_][A-Za-z0-9_]*=/ || c ~ /^(if|then|else|elif|do|while|until|!|env|nice|time|command)$/) i++
+        else if (c == "timeout") { i++; while (i <= nw && words[i] ~ /^-/) i++; i++ }
+        else if (c == "xargs") { i++; while (i <= nw && words[i] ~ /^-/) { if (words[i] ~ /^-[nLPIdsE]$/) i++; i++ } }
+        else break
+    }
+    if (i <= nw) {
+        c = words[i]
+        if (c ~ /^\/(usr\/)?bin\/[^\/]+$/ || c ~ /^\/gpfs\/apps\/.*\/[^\/]+$/) sub(/.*\//, "", c)
+        if (c !~ /^(for|case|in|done|fi|esac)$/) {
+            if (index(allowed, " " c " ") == 0) no("\"" c "\" is not on the read-only list")
+            nargs = 0
+            for (j = i + 1; j <= nw; j++) {
+                a = words[j]
+                if (a ~ /^--output/) no(c " " a " writes a file")
+                if (c == "sort" && a ~ /^-[A-Za-z]*o/) no("sort -o writes a file")
+                if (c == "sed" && (a ~ /^-[A-Za-z]*i/ || a ~ /^--in-place/)) no("sed -i edits files")
+                if (c == "sed" && a !~ /^-/ && a ~ /(^|[;{}\/0-9 \t])[wWe]([ \t]|$)/) no("sed w/e commands write files or run commands")
+                if (c == "awk" && a ~ /system|getline|print[^;}]*[>|]/) no("awk may run commands or write files")
+                if (c == "find" && a ~ /^-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)$/) no("find " a " is not read-only")
+                if (a !~ /^-/) nargs++
+            }
+            if (c == "uniq" && nargs > 1) no("uniq with an output file writes it")
+            if (c == "scontrol" && words[i + 1] != "show") no("only scontrol show is read-only")
+            if (c == "git" && words[i + 1] !~ /^(log|status|diff|show|rev-parse|ls-files|describe|blame)$/)
+                no("only git log/status/diff/show/rev-parse/ls-files/describe/blame are read-only")
+        }
+    }
+    nw = 0
+}
+{ s = s (NR > 1 ? "\n" : "") $0 }
+END {
+    n = length(s); q = ""; w = ""; nw = 0
+    for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1); d = substr(s, i + 1, 1)
+        if (q == "\047") { if (c == "\047") q = ""; else w = w c; continue }
+        if (c == "`" || (c == "$" && d == "(")) no("command substitution ($(...) or backticks)")
+        if (q == "\"") {
+            if (c == "\\") { w = w d; i++ } else if (c == "\"") q = ""; else w = w c
+            continue
+        }
+        if (c == "\\") { w = w d; i++; continue }
+        if (c == "\047" || c == "\"") { q = c; continue }
+        if ((c == "<" || c == ">") && d == "(") no("process substitution")
+        if (c == ">" || (c == "&" && d == ">")) {
+            if (c == "&") i++
+            if (w ~ /^[0-9]$/) w = ""
+            r = substr(s, i + 1)
+            if (r ~ /^&[0-9-]/) { i += 2; continue }
+            if (match(r, /^>?[ \t]*\/dev\/null/)) {
+                e = substr(r, RLENGTH + 1, 1)
+                if (e == "" || e ~ /[ \t;&|)\n]/) { i += RLENGTH; continue }
+            }
+            no("output redirection to a file")
+        }
+        if (c ~ /[;&|()\n]/) { segment(); continue }
+        if (c == " " || c == "\t" || c == "<") { word(); continue }
+        w = w c
+    }
+    if (q != "") no("unclosed quote")
+    segment()
+}'
+guard_command() {
+    [ "${HPC_READONLY:-0}" = 1 ] || return 0
+    local why
+    why="$(printf '%s\n' "$1" | awk -v allowed="$(printf ' %s ' "$RO_COMMANDS" | tr '\n' ' ')" "$READONLY_AWK")"
+    [ -z "$why" ] ||
+        die "command blocked in read-only mode: $why (allowed: commands that only read, such as ls, cat, grep, du, squeue, sacct; no \$(...), backticks or redirection to files)"
+}
+
+# --- Waivers -------------------------------------------------------------------------------
+# The log has one tab-separated line per event:
+#   start  ID  ISSUED  UNTIL  UNTIL_EPOCH  REMOTE_REPO  JOBS  MAX_MINUTES  MAX_NODES  ACCOUNTS  TASK
+#   job    ID  TIME  JOBID  QUEUE  ACCOUNT  TIME_LIMIT  NODES  SCRIPT
+#   end    ID  TIME  REASON
+# A project (its remote copy) has at most one active waiver: started, not ended, not expired.
+
+now() { echo "${HPC_NOW:-$(date +%s)}"; }  # HPC_NOW: a fixed time, for the tests
+# fmt_time EPOCH [FORMAT]: local time (GNU date, else BSD date)
+fmt_time() {
+    local f="${2:-%Y-%m-%d %H:%M}"
+    date -d "@$1" "+$f" 2>/dev/null || date -r "$1" "+$f"
+}
+from_minutes() { printf '%d:%02d:00\n' $(( $1 / 60 )) $(( $1 % 60 )); }
+one_line() { printf '%s' "$1" | tr '\t\n' '  '; }
+waiver_log() {
+    mkdir -p "$(dirname "$WAIVER_LOG")"
+    local IFS=$'\t'
+    printf '%s\n' "$*" >> "$WAIVER_LOG"
+}
+
+# waiver_until WHEN: epoch for YYYY-MM-DD (end of that day), 'YYYY-MM-DD HH:MM', HH:MM (today),
+# Nh or Nd (from now); fails on anything else
+waiver_until() {
+    local s="$1" t today
+    local re_rel='^[0-9]+[hd]$' re_hm='^[0-9]{1,2}:[0-9]{2}$' re_day='^[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+    local re_full='^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{1,2}:[0-9]{2}$'
+    if [[ "$s" =~ $re_rel ]]; then
+        if [[ "$s" == *h ]]; then echo $(( $(now) + 10#${s%h} * 3600 )); else echo $(( $(now) + 10#${s%d} * 86400 )); fi
+        return 0
+    fi
+    if [[ "$s" =~ $re_hm ]]; then today="$(fmt_time "$(now)" %Y-%m-%d)"; s="$today $s"
+    elif [[ "$s" =~ $re_day ]]; then s="$s 23:59"; fi
+    [[ "$s" =~ $re_full ]] || return 1
+    t="$(date -d "$s" +%s 2>/dev/null || date -j -f '%Y-%m-%d %H:%M' "$s" +%s 2>/dev/null)" || return 1
+    [ -n "$t" ] || return 1
+    echo "$t"
+}
+
+# load_waiver: the project's active waiver in W_* (W_ID empty when there is none). A waiver
+# past its end time is recorded as expired here.
+load_waiver() {
+    W_ID=""
+    [ -f "$WAIVER_LOG" ] || return 0
+    local line _
+    line="$(awk -F'\t' -v p="$HPC_REMOTE_REPO" '
+        $1 == "start" && $6 == p { rec[$2] = $0; order[++n] = $2 }
+        $1 == "job" { used[$2]++ }
+        $1 == "end" { ended[$2] = 1 }
+        END { for (i = n; i >= 1; i--) if (!(order[i] in ended)) { print rec[order[i]] "\t" used[order[i]] + 0; exit } }
+    ' "$WAIVER_LOG")"
+    [ -n "$line" ] || return 0
+    IFS=$'\t' read -r _ W_ID W_ISSUED W_UNTIL_ISO W_UNTIL _ W_JOBS W_MAXMIN W_MAXNODES W_ACCOUNTS W_TASK W_USED <<< "$line"
+    if [ "$W_UNTIL" -le "$(now)" ]; then
+        waiver_log end "$W_ID" "$(fmt_time "$(now)")" "expired"
+        note "waiver $W_ID ($W_TASK) expired at $W_UNTIL_ISO"
+        W_ID=""
+    elif [ "$W_USED" -ge "$W_JOBS" ]; then
+        waiver_log end "$W_ID" "$(fmt_time "$(now)")" "all $W_JOBS jobs used"
+        W_ID=""
+    fi
+    return 0
+}
+
+waiver_print() {
+    if [ -z "$W_ID" ]; then echo "WAIVER=none"; return 0; fi
+    echo "WAIVER=$W_ID"
+    echo "TASK=$W_TASK"
+    echo "ISSUED=$W_ISSUED"
+    echo "UNTIL=$W_UNTIL_ISO"
+    echo "JOBS=$W_USED/$W_JOBS"
+    echo "MAX_TIME=$(from_minutes "$W_MAXMIN")"
+    echo "MAX_NODES=$W_MAXNODES"
+    echo "ACCOUNTS=$W_ACCOUNTS"
+}
+
+waiver_start() {
+    local task="" jobs="" until="" maxtime="" maxnodes="$HPC_ASK_NODES" accounts="$HPC_ACCOUNT"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --task|--jobs|--until|--max-time|--max-nodes|--account)
+                [ $# -ge 2 ] || die "$1 needs a value" ;;
+        esac
+        case "$1" in
+            --task) task="$2"; shift ;;
+            --jobs) jobs="$2"; shift ;;
+            --until) until="$2"; shift ;;
+            --max-time) maxtime="$2"; shift ;;
+            --max-nodes) maxnodes="$2"; shift ;;
+            --account) accounts="$2"; shift ;;
+            -h|--help) usage ;;
+            *) die "unknown waiver start option: $1" ;;
+        esac
+        shift
+    done
+    guard_write "waiver start"
+    [ -n "$task" ] || die "waiver start needs --task: what the jobs are for"
+    [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || die "waiver start needs --jobs N: the most jobs it covers"
+    [[ "$maxnodes" =~ ^[1-9][0-9]*$ ]] || die "--max-nodes must be a whole number, got '$maxnodes'"
+    local re_time='^([0-9]+-)?[0-9]+(:[0-9]+){0,2}$' maxmin
+    if [ -n "$maxtime" ]; then
+        [[ "$maxtime" =~ $re_time ]] || die "--max-time: use a SLURM time such as 30, 2:00:00 or 1-00:00:00; got '$maxtime'"
+        maxmin="$(to_minutes "$maxtime")"
+    else
+        maxmin=$(( HPC_ASK_HOURS * 60 ))
+    fi
+    accounts="$(printf '%s' "$accounts" | tr -d ' ')"
+    [ -n "$accounts" ] || die "no account: pass --account, or set account in project.yaml or allocations.default in user.yaml"
+    local known a
+    known=" $(cfg_keys allocations.accounts | tr '\n' ' ')"
+    for a in $(printf '%s' "$accounts" | tr ',' ' '); do
+        [[ "$known" == *" $a "* ]] || die "account $a is not under allocations.accounts in $USER_CONFIG"
+    done
+
+    load_waiver
+    [ -z "$W_ID" ] ||
+        die "waiver $W_ID is still active for this project ($W_TASK; until $W_UNTIL_ISO; $W_USED/$W_JOBS jobs). End it first: hpc waiver end"
+    local t start maxepoch
+    start="$(now)"; maxepoch=$(( start + HPC_WAIVER_MAX_DAYS * 86400 ))
+    if [ -z "$until" ]; then
+        t="$maxepoch"
+    else
+        t="$(waiver_until "$until")" ||
+            die "--until: use YYYY-MM-DD, 'YYYY-MM-DD HH:MM', HH:MM (today), Nh or Nd; got '$until'"
+        [ "$t" -gt "$start" ] || die "--until $until is not in the future"
+        [ "$t" -le "$maxepoch" ] ||
+            die "--until $until is further away than preferences.waiver_max_days ($HPC_WAIVER_MAX_DAYS days)"
+    fi
+    local id
+    id="w-$(fmt_time "$start" %Y%m%d-%H%M%S)"
+    waiver_log start "$id" "$(fmt_time "$start")" "$(fmt_time "$t")" "$t" "$HPC_REMOTE_REPO" \
+        "$jobs" "$maxmin" "$maxnodes" "$accounts" "$(one_line "$task")"
+    load_waiver
+    waiver_print
+    note "waiver $id recorded in $WAIVER_LOG. It ends at $W_UNTIL_ISO, after $jobs jobs, or with: hpc waiver end"
+}
+
+waiver_end() {
+    local reason="ended"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --reason) [ $# -ge 2 ] || die "--reason needs a value"; reason="$2"; shift ;;
+            -h|--help) usage ;;
+            *) die "unknown waiver end option: $1" ;;
+        esac
+        shift
+    done
+    load_waiver
+    [ -n "$W_ID" ] || die "no active waiver for this project"
+    waiver_log end "$W_ID" "$(fmt_time "$(now)")" "$(one_line "$reason")"
+    echo "WAIVER=$W_ID"
+    echo "ENDED=$reason"
+    echo "JOBS=$W_USED/$W_JOBS"
+}
+
+# Every waiver of this project (--all: of every project): status, times, jobs, task
+waiver_list() {
+    local all=""
+    case "${1:-}" in --all) all=1 ;; "") ;; *) die "unknown waiver list option: $1" ;; esac
+    [ -f "$WAIVER_LOG" ] || { echo "no waivers recorded ($WAIVER_LOG)"; return 0; }
+    load_waiver  # records an expired one first
+    awk -F'\t' -v p="$HPC_REMOTE_REPO" -v all="$all" '
+        $1 == "start" && (all || $6 == p) {
+            o[++n] = $2; iss[$2] = $3; unt[$2] = $4; tot[$2] = $7; task[$2] = $11; proj[$2] = $6 }
+        $1 == "job" { used[$2]++; ids[$2] = ids[$2] " " $4 }
+        $1 == "end" { endt[$2] = $3; why[$2] = $4 }
+        END {
+            if (n == 0) print "no waivers recorded for this project"
+            for (i = 1; i <= n; i++) {
+                w = o[i]
+                st = (w in endt) ? "ended " endt[w] " (" why[w] ")" : "active"
+                printf "%s  %s%s\n", w, task[w], (all ? "  [" proj[w] "]" : "")
+                printf "  issued %s, until %s, %s\n", iss[w], unt[w], st
+                printf "  jobs %d/%d%s\n", used[w], tot[w], (used[w] ? ":" ids[w] : "")
+            }
+        }' "$WAIVER_LOG"
+}
+
+cmd_waiver() {
+    local action="${1:-status}"
+    [ $# -eq 0 ] || shift
+    need project.remote_repo
+    case "$action" in
+        start) waiver_start "$@" ;;
+        status) load_waiver; waiver_print ;;
+        end) waiver_end "$@" ;;
+        list) waiver_list "$@" ;;
+        -h|--help) usage ;;
+        *) die "unknown waiver command: $action (start, status, end or list)" ;;
+    esac
+}
+
+cmd_host() { pick_host; }
+
+cmd_config() {
+    if [ "${1:-}" = --raw ]; then printf '%s\n' "$CFG"; return; fi
+    [ -f "$USER_CONFIG" ] ||
+        note "missing: $USER_CONFIG (template: $HPC_DIR/user.example.yaml, or run the hpc-setup skill)"
+    [ -f "$PROJECT_CONFIG" ] ||
+        note "missing: $PROJECT_CONFIG (template: $HPC_DIR/project.example.yaml, or run the hpc-setup skill)"
+    echo "USER_CONFIG=$USER_CONFIG"
+    echo "PROJECT_CONFIG=$PROJECT_CONFIG"
+    echo "PROJECT=$PNAME"
+    echo "LOCAL_REPO=$REPO"
+    echo "REMOTE_REPO=$HPC_REMOTE_REPO"
+    echo "LOGIN_HOSTS=$HPC_HOSTS"
+    echo "TRANSFER_HOST=$HPC_TRANSFER_HOST"
+    echo "USER=${HPC_USER:-(ssh login user)}"
+    echo "LOGS_DIR=$HPC_LOGS_DIR"
+    echo "PARTITION=$HPC_PARTITION"
+    echo "READONLY=${HPC_READONLY:-0}"
+    echo "WAIVER_LOG=$WAIVER_LOG"
+    echo "WAIVER_MAX_DAYS=$HPC_WAIVER_MAX_DAYS"
+    local a j k problems=() accounts
+    accounts="$(cfg_keys allocations.accounts | tr '\n' ' ')"
+    echo "DEFAULT_ACCOUNT=$HPC_ACCOUNT"
+    for a in $accounts; do
+        echo "ACCOUNT=$a type=$(acct_type "$a") debug=$(debug_queue "$a") interactive=$(interactive_queue "$a") interactive_max_procs=$(interactive_max_procs "$a") long=$(long_queue "$a")"
+    done
+    for k in $(cfg_keys storage); do echo "STORAGE=$k $(cfg "storage.$k.path")"; done
+    for j in $(cfg_keys project.jobs); do
+        local js; js="$(cfg "project.jobs.$j.script")"
+        echo "JOB=$j script=$js${HPC_DEFAULT_JOB:+$([ "$j" = "$HPC_DEFAULT_JOB" ] && echo ' (default)')}"
+        if [ -z "$js" ]; then problems+=("jobs.$j has no script (project.yaml)")
+        elif [ ! -f "$REPO/$js" ]; then problems+=("jobs.$j.script not found locally: $js"); fi
+    done
+    local missing=()
+    for k in ssh.login_hosts allocations.default project.name project.remote_repo; do
+        [ -n "$(cfg "$k")" ] || missing+=("$k")
+    done
+    echo "MISSING=${missing[*]+"${missing[*]}"}"
+    while IFS= read -r k; do
+        [ -n "$k" ] && problems+=("unresolved placeholder in ${k%%=*}: ${k#*=} (no such storage area or user in user.yaml)")
+    done < <(printf '%s\n' "$CFG" | grep -E '^(project|storage)\.[^=]*=.*\{[^}]*\}' || true)
+    while IFS= read -r k; do
+        [ -n "$k" ] && problems+=("template value left in ${k%%=*}: ${k#*=}")
+    done < <(printf '%s\n' "$CFG" | grep -E '^(user|storage\.[^=]*\.path|project\.remote_repo)=.*(<|NNN)' || true)
+    [ -z "$HPC_ACCOUNT" ] || [[ " $accounts" == *" $HPC_ACCOUNT "* ]] ||
+        problems+=("default account $HPC_ACCOUNT is not under allocations.accounts in user.yaml")
+    [ -z "$HPC_DEFAULT_JOB" ] || [ -n "$(cfg "project.jobs.$HPC_DEFAULT_JOB.script")" ] ||
+        problems+=("default_job ($HPC_DEFAULT_JOB) is not under jobs in project.yaml")
+    for k in "${problems[@]+"${problems[@]}"}"; do echo "PROBLEM=$k"; done
+    return 0
+}
+
+cmd_push() {
+    local dry="" all="" paths=() p
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --dry-run|-n) dry=1 ;;
+            --all) all=1 ;;
+            -h|--help) usage ;;
+            -*) die "unknown push option: $1" ;;
+            *) paths+=("$1") ;;
+        esac
+        shift
+    done
+    [ -n "$all" ] || [ ${#paths[@]} -gt 0 ] ||
+        die "push needs PATH... or --all (other sessions may run jobs from the remote copy, so prefer pushing only what changed)"
+    [ -n "$all" ] && [ ${#paths[@]} -gt 0 ] && die "give either --all or paths, not both"
+    [ -n "$dry" ] || guard_write push
+    need project.remote_repo
+
+    # Paths may be given relative to the current directory or to the repo root
+    local rel=() r
+    for p in "${paths[@]+"${paths[@]}"}"; do
+        r="$(repo_rel "$p")" || exit 1
+        [ "$r" != . ] || die "$p is the whole repo: use push --all (only when the user asks)"
+        rel+=("$r")
+    done
+
+    local args=(-az --itemize-changes -e "ssh ${SSH_OPTS[*]}")
+    local ex
+    set -f
+    for ex in $HPC_PUSH_EXCLUDES; do args+=(--exclude="$ex"); done
+    set +f
+    if [ -n "$dry" ]; then
+        # A dry run compares contents, so it lists exactly the files that differ from the remote copy
+        args+=(--dry-run --checksum)
+    else
+        # Create the remote copy on the first push, in the same connection
+        args+=(--rsync-path="mkdir -p $(printf '%q' "$HPC_REMOTE_REPO") && rsync")
+    fi
+
+    pick_host
+    cd "$REPO"
+    if [ -n "$all" ]; then
+        quiet rsync "${args[@]}" ./ "$HOST:$HPC_REMOTE_REPO/"
+    else
+        quiet rsync "${args[@]}" --relative "${rel[@]}" "$HOST:$HPC_REMOTE_REPO/"
+    fi
+    [ -n "$dry" ] && note "dry run: nothing was transferred" || true
+}
+
+cmd_submit() {
+    local account="" queue="" time="" name="" force="" approved="" dry="" pos=()
+    # Options are accepted anywhere (agents often put --dry-run last); after `--` everything is
+    # passed to the script. Unknown options are an error, never forwarded.
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -A|--account|-q|--qos|-t|--time|-J|--job-name)
+                [ $# -ge 2 ] || die "$1 needs a value" ;;
+        esac
+        case "$1" in
+            -A|--account) account="$2"; shift ;;
+            -q|--qos) queue="$2"; shift ;;
+            -t|--time) time="$2"; shift ;;
+            -J|--job-name) name="$2"; shift ;;
+            --force) force=1 ;;
+            --approved) approved=1 ;;
+            --dry-run|-n) dry=1 ;;
+            -h|--help) usage ;;
+            --) shift; pos+=("$@"); break ;;
+            -*) die "unknown submit option: $1 (script arguments that start with - go after --)" ;;
+            *) pos+=("$1") ;;
+        esac
+        shift
+    done
+    [ -n "$dry" ] || guard_write submit
+    # What to run: a job name from project.yaml `jobs`, a script path, or the default job
+    local job="" script="" sargs=()
+    if [ ${#pos[@]} -gt 0 ] && [ -n "$(cfg "project.jobs.${pos[0]}.script")" ]; then
+        job="${pos[0]}"; script="$(cfg "project.jobs.$job.script")"
+        [ ${#pos[@]} -gt 1 ] && sargs=("${pos[@]:1}")
+    elif [ ${#pos[@]} -gt 0 ] && [[ "${pos[0]}" == *.sh || "${pos[0]}" == *.sbatch ]]; then
+        script="${pos[0]}"; job="$(job_for_script "$script")"
+        [ ${#pos[@]} -gt 1 ] && sargs=("${pos[@]:1}")
+    else
+        [ -n "$HPC_DEFAULT_JOB" ] ||
+            die "give a job (one of: $(cfg_keys project.jobs | tr '\n' ' ')) or a script; default_job is not set in project.yaml"
+        job="$HPC_DEFAULT_JOB"; script="$(cfg "project.jobs.$job.script")"
+        [ -n "$script" ] || die "default_job ($job) has no jobs.$job.script in project.yaml"
+        [ ${#pos[@]} -gt 0 ] && sargs=("${pos[@]}")
+    fi
+    [ -f "$REPO/$script" ] || die "no such script in the local repo: $script"
+
+    # Account: -A, else the job's, else the project's, else the user's default; only accounts
+    # listed in the user's allocations
+    if [ -z "$account" ] && [ -n "$job" ]; then account="$(cfg "project.jobs.$job.account")"; fi
+    [ -n "$account" ] || account="$HPC_ACCOUNT"
+    [ -n "$account" ] || die "no account: pass -A, or set account in project.yaml or allocations.default in user.yaml"
+    local known
+    known="$(cfg_keys allocations.accounts | tr '\n' ' ')"; known="${known:-none }"
+    [[ " $known" == *" $account "* ]] ||
+        die "account $account is not under allocations.accounts in $USER_CONFIG (listed: ${known% }). Add it there first if the user has access to it."
+    if [ -z "$time" ] && [ -n "$job" ]; then time="$(cfg "project.jobs.$job.time")"; fi
+
+    # Job name: -J, else the first argument for jobs with name_from_arg (scripts whose log path
+    # uses %x per model/case), else the script's own #SBATCH -J / --job-name
+    if [ -z "$name" ] && [ -n "$job" ] && [ ${#sargs[@]} -gt 0 ] && is_true "$(cfg "project.jobs.$job.name_from_arg")"; then
+        name="${sargs[0]}"
+    fi
+    [ -n "$name" ] || name="$(sbatch_directive "$REPO/$script" job-name J)"
+
+    # Queue from the time limit: short jobs to the debug queue, everything else to the long one
+    local limit="${time:-$(sbatch_directive "$REPO/$script" time t)}"
+    if [ -z "$queue" ] && [ -n "$job" ]; then queue="$(cfg "project.jobs.$job.queue")"; fi
+    [ -z "$queue" ] || queue="$(resolve_queue "$account" "$queue")"
+    if [ "$queue" = "$(interactive_queue "$account")" ] && [ -n "$limit" ] &&
+        [ "$(to_minutes "$limit")" -gt "$HPC_INTERACTIVE_MAX_MIN" ]; then
+        die "$queue allows at most $HPC_INTERACTIVE_MAX_MIN minutes; the job asks for $limit"
+    fi
+    if [ "$queue" = "$(interactive_queue "$account")" ]; then
+        # processes = --ntasks x --cpus-per-task from the script (1 when not set)
+        local maxp nt cpt
+        maxp="$(interactive_max_procs "$account")"
+        nt="$(sbatch_directive "$REPO/$script" ntasks n)"; cpt="$(sbatch_directive "$REPO/$script" cpus-per-task c)"
+        if [ -n "$maxp" ] && [ $(( ${nt:-1} * ${cpt:-1} )) -gt "$maxp" ]; then
+            die "$queue allows at most $maxp processes; $script asks for ${nt:-1} tasks x ${cpt:-1} cpus"
+        fi
+    fi
+    if [ -z "$queue" ]; then
+        [ -n "$limit" ] || die "no --time / -t in $script; pass -t or -q"
+        if [ "$(to_minutes "$limit")" -le "$HPC_DEBUG_MAX_MIN" ]; then
+            queue="$(debug_queue "$account")"
+        else
+            queue="$(long_queue "$account")"
+        fi
+    fi
+    if [ -n "$job" ]; then echo "JOB=$job"; fi
+    echo "ACCOUNT=$account"
+
+    # Waiver: a job within the project's active waiver is submitted and counted under it; a job
+    # outside it needs the user's go-ahead for that job (--approved, not counted)
+    local nodes
+    nodes="$(sbatch_directive "$REPO/$script" nodes N)"; nodes="${nodes##*-}"; nodes="${nodes:-1}"
+    load_waiver
+    if [ -n "$approved" ]; then
+        W_ID=""
+        echo "WAIVER=none (approved by the user for this job)"
+    elif [ -n "$W_ID" ]; then
+        local why=""
+        if [ -z "$limit" ]; then why="the job has no time limit"
+        elif [ "$(to_minutes "$limit")" -gt "$W_MAXMIN" ]; then why="time $limit is above its $(from_minutes "$W_MAXMIN")"
+        elif ! [[ "$nodes" =~ ^[0-9]+$ ]] || [ "$nodes" -gt "$W_MAXNODES" ]; then why="$nodes nodes, it allows $W_MAXNODES"
+        elif [[ ",$W_ACCOUNTS," != *",$account,"* ]]; then why="account $account is not in it ($W_ACCOUNTS)"
+        elif [ -n "$force" ]; then why="--force is never covered by a waiver"
+        fi
+        [ -z "$why" ] ||
+            die "outside waiver $W_ID ($W_TASK): $why. Ask the user; with their go-ahead for this job, rerun with --approved."
+        echo "WAIVER=$W_ID ($((W_USED + 1))/$W_JOBS)"
+    else
+        echo "WAIVER=none"
+    fi
+
+    # Fingerprint of remote copy + script + arguments, stored as the job comment (and so also in
+    # sacct's SubmitLine), to refuse duplicate submits. The remote copy keeps projects apart.
+    local fp
+    fp="hpc:$(printf '%s\n' "$HPC_REMOTE_REPO" "$script" "${sargs[@]+"${sargs[@]}"}" | { md5 -q 2>/dev/null || md5sum | cut -d' ' -f1; } | cut -c1-12)"
+    # The job comment also names the waiver it runs under: <fingerprint>,<waiver id>
+    local sb=(sbatch -A "$account" -q "$queue" --comment="$fp${W_ID:+,$W_ID}")
+    [ -n "$time" ] && sb+=(-t "$time")
+    [ -n "$name" ] && sb+=(-J "$name")
+    local sbatch_cmd
+    sbatch_cmd="$(printf '%q ' "${sb[@]}" "$script" "${sargs[@]+"${sargs[@]}"}")"
+
+    # SLURM does not create the --output/--error directories; a missing one fails the job silently.
+    # %x in a log path is the job name, or the script's file name when none is set.
+    local logname="${name:-$(basename "$script")}" log_o log_e logdirs="" d
+    log_o="$(sbatch_directive "$REPO/$script" output o)"; log_e="$(sbatch_directive "$REPO/$script" error e)"
+    for d in "$log_o" "$log_e"; do
+        [ -n "$d" ] || continue
+        d="$(dirname "$(fill_log "$d" "$logname")")"
+        if [[ "$d" == *%* ]]; then note "warning: cannot create log directory $d before submitting (it depends on the job id)"
+        else logdirs="$logdirs $(printf '%q' "$d")"; fi
+    done
+
+    echo "QUEUE=$queue"
+    echo "TIME=${limit:-default}"
+    echo "CMD=$sbatch_cmd"
+    if [ -n "$dry" ]; then note "dry run: not submitted"; return; fi
+    [ -n "$W_ID" ] || [ -n "$approved" ] ||
+        note "no active waiver: submit only after the user approved this job (RULES.md)"
+
+    need project.remote_repo
+    pick_host  # here, not inside a $(...) below, so HOST is set once and HOST= is not captured
+    # The job runs the remote copy of the script: warn if it differs from the local one
+    local lsum rsum
+    lsum="$(md5 -q "$REPO/$script" 2>/dev/null || md5sum "$REPO/$script" | cut -d' ' -f1)"
+    rsum="$(remote "md5sum $(printf '%q' "$HPC_REMOTE_REPO/$script") 2>/dev/null | cut -d' ' -f1")" || true
+    [ "$lsum" = "$rsum" ] ||
+        note "warning: $script on $HOST differs from the local copy (push it first: hpc push $script)"
+
+    if [ -z "$force" ]; then
+        # One squeue call for both checks: lines "<jobid>|<qos>|<comment>"
+        local q same debug
+        q="$(remote "squeue -h $(squeue_user) -o '%i|%q|%k'")" || die "could not read the queue"
+        same="$(echo "$q" | awk -F'|' -v fp="$fp" '{split($3, c, ",")} c[1] == fp {printf "%s ", $1}')"
+        [ -z "$same" ] ||
+            die "an identical job (same script and arguments) is already queued or running: ${same% }. Do not resubmit; follow it with: hpc status ${same%% *}. A second identical run needs --force and the user's explicit go-ahead."
+        # An identical job that already completed recently: its results exist, do not rerun it.
+        # (Failed, timed-out or cancelled ones may be retried.)
+        local done_
+        done_="$(remote "sacct $(sacct_user) -S now-${HPC_RECENT_HOURS}hours -X -n -P -o JobID,State,End,SubmitLine" |
+            awk -F'|' -v c="--comment=$fp" '$2 == "COMPLETED" && index($0, c) {print $1 " (ended " $3 ")"}' |
+            tail -1)"
+        [ -z "$done_" ] ||
+            die "an identical job already completed in the last ${HPC_RECENT_HOURS} h: $done_. Use its results (hpc status ${done_%% *}) instead of resubmitting. A rerun needs --force and the user's explicit go-ahead."
+        if [ "$queue" = "$(debug_queue "$account")" ]; then
+            debug="$(echo "$q" | awk -F'|' -v dq="$queue" '$2 == dq {printf "%s ", $1}')"
+            [ -z "$debug" ] ||
+                die "$queue allows one job per user and ${debug% } is queued or running. Wait for it (hpc status). Sending this job to another queue costs another node: only with the user's go-ahead."
+        fi
+    fi
+
+    local out jobid
+    out="$(remote "cd $(printf '%q' "$HPC_REMOTE_REPO") && mkdir -p${logdirs:- $(printf '%q' "$HPC_LOGS_DIR")} && $sbatch_cmd" 2>&1)" ||
+        die "sbatch failed: $out"
+    echo "$out" >&2
+    jobid="$(echo "$out" | sed -n 's/^Submitted batch job \([0-9]*\).*/\1/p')"
+    [ -n "$jobid" ] || die "could not read the job id from: $out"
+    echo "JOBID=$jobid"
+    if [ -n "$W_ID" ]; then
+        waiver_log job "$W_ID" "$(fmt_time "$(now)")" "$jobid" "$queue" "$account" "$limit" "$nodes" "$script"
+        if [ $((W_USED + 1)) -ge "$W_JOBS" ]; then
+            waiver_log end "$W_ID" "$(fmt_time "$(now)")" "all $W_JOBS jobs used"
+            note "waiver $W_ID: all $W_JOBS jobs used, so it has ended; ask the user before the next job"
+        fi
+    fi
+    [ -z "$log_o" ] || echo "LOG_OUT=$(fill_log "$log_o" "$logname" "$jobid")"
+    [ -z "$log_e" ] || echo "LOG_ERR=$(fill_log "$log_e" "$logname" "$jobid")"
+    return 0
+}
+
+cmd_status() {
+    local job="" all="" lines=50
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --all) all=1 ;;
+            -n) [ $# -ge 2 ] || die "-n needs a number of lines"; lines="$2"; shift ;;
+            -h|--help) usage ;;
+            -*) die "unknown status option: $1" ;;
+            *) job="$1" ;;
+        esac
+        shift
+    done
+    # Both end up in the remote shell command: only plain numbers
+    [[ "$lines" =~ ^[0-9]+$ ]] || die "-n must be a number of lines, got '$lines'"
+    [ -z "$job" ] || [[ "$job" =~ ^[0-9]+$ ]] || die "job id must be a number: $job"
+    need project.remote_repo
+    local repo_q
+    repo_q="$(printf '%q' "$HPC_REMOTE_REPO")"
+    local s="echo '== queue'; squeue $(squeue_user) --format='%.10i %.10P %.25j %.9T %.10M %.6D %R'"
+    if [ -n "$all" ]; then
+        s="$s; echo '== last 24 h'; sacct $(sacct_user) -S now-1days -X --format=JobID,JobName%25,QOS,State,ExitCode,Elapsed,Start,End"
+    fi
+    if [ -n "$job" ]; then
+        s="$s; echo '== job $job'; sacct -j $job -X --format=JobID,JobName%25,State,ExitCode,Elapsed,Start,End"
+    fi
+    s="$s; $(find_log "$job")"
+    s="$s; if [ -n \"\$f\" ]; then echo \"== \${f#$repo_q/} (last $lines lines)\"; tail -n $lines \"\$f\";"
+    s="$s e=\${f%.out}.err; if [ -s \"\$e\" ]; then echo \"== \${e#$repo_q/} (last 20 lines)\"; tail -n 20 \"\$e\"; fi;"
+    s="$s else echo '== no log file found under $HPC_LOGS_DIR'; fi"
+    remote "$s"
+}
+
+# Wait for a job to end, polling on MN5 in one ssh session. Bounded so it fits inside an agent's
+# per-command timeout: when it returns STATE=PENDING/RUNNING, simply call it again.
+cmd_wait() {
+    local job="" max="$HPC_WAIT_MAX"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --max) [ $# -ge 2 ] || die "--max needs a number of seconds"; max="$2"; shift ;;
+            -h|--help) usage ;;
+            -*) die "unknown wait option: $1" ;;
+            *) job="$1" ;;
+        esac
+        shift
+    done
+    [[ "$job" =~ ^[0-9]+$ ]] || die "wait needs a numeric job id"
+    [[ "$max" =~ ^[0-9]+$ ]] || die "--max must be a number of seconds"
+    need project.remote_repo
+    local repo_q
+    repo_q="$(printf '%q' "$HPC_REMOTE_REPO")"
+    remote "end=\$((SECONDS + $max))
+        while :; do
+            st=\$(sacct -j $job -X -n -P -o State | head -1 | cut -d' ' -f1)
+            case \"\$st\" in PENDING|RUNNING|REQUEUED|SUSPENDED|CONFIGURING|COMPLETING|'') ;; *) break ;; esac
+            [ \$SECONDS -ge \$end ] && break
+            sleep 15
+        done
+        echo \"STATE=\${st:-UNKNOWN}\"
+        sacct -j $job -X -n -P -o ExitCode,Elapsed,Start,End | head -1 | awk -F'|' '{print \"EXIT_CODE=\" \$1; print \"ELAPSED=\" \$2; print \"START=\" \$3; print \"END=\" \$4}'
+        case \"\$st\" in PENDING|RUNNING|REQUEUED|SUSPENDED|CONFIGURING|COMPLETING|'')
+            echo 'hpc: job not finished yet; run the same hpc wait command again' >&2 ;;
+        *)  $(find_log "$job")
+            if [ -n \"\$f\" ]; then echo \"LOG_OUT=\${f#$repo_q/}\"; echo '== last 30 lines'; tail -n 30 \"\$f\"; fi
+            e=\${f%.out}.err
+            if [ -s \"\$e\" ] && grep -q -i -E 'error|traceback|killed' \"\$e\"; then echo '== errors in .err'; grep -i -E 'error|traceback|killed' \"\$e\" | tail -n 15; fi ;;
+        esac"
+}
+
+cmd_cancel() {
+    [ $# -gt 0 ] || die "cancel needs at least one job id"
+    guard_write cancel
+    local j
+    for j in "$@"; do [[ "$j" =~ ^[0-9]+$ ]] || die "job id must be a number: $j"; done
+    remote "scancel $* && echo cancelled: $*"
+}
+
+# Copy logs, wandb runs or any path of the remote copy to the same place in the local repo.
+# Measures first: more than preferences.ask_before.copy_gb not yet here needs --force.
+cmd_pull() {
+    local force="" items=() paths=() d wandb=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --force) force=1 ;;
+            -h|--help) usage ;;
+            -*) die "unknown pull option: $1" ;;
+            *) items+=("$1") ;;
+        esac
+        shift
+    done
+    [ ${#items[@]} -gt 0 ] || items=(logs)
+    for d in "${items[@]}"; do
+        case "$d" in
+            logs) paths+=("$HPC_LOGS_DIR") ;;
+            wandb) paths+=("$HPC_WANDB_DIR"); wandb=1 ;;
+            all) paths+=("$HPC_LOGS_DIR" "$HPC_WANDB_DIR"); wandb=1 ;;
+            *) paths+=("$d") ;;
+        esac
+    done
+    # Paths go into the remote shell (rsync and du): repo-relative, plain characters only
+    local clean=()
+    for d in "${paths[@]}"; do
+        d="${d%/}"; d="${d#./}"
+        case "/$d/" in //*|*/../*) die "pull: give a path inside the remote repo (not absolute, no ..): $d" ;; esac
+        [[ "$d" =~ ^[A-Za-z0-9._/@+=,-]+$ ]] || die "pull: unsupported characters in path: $d"
+        [ "$d" != . ] || die "pull: refusing to pull the whole remote repo"
+        clean+=("$d")
+    done
+    [ -z "$force" ] || guard_write "pull --force"
+    need project.remote_repo
+    pick_host
+
+    # One connection to measure everything: "<d|f|-> <KB>" per path, in order
+    local q="" info
+    for d in "${clean[@]}"; do q="$q $(printf '%q' "$HPC_REMOTE_REPO/$d")"; done
+    info="$(remote "for p in$q; do
+        if [ -d \"\$p/\" ]; then t=d; s=\"\$p/\"; elif [ -e \"\$p\" ]; then t=f; s=\"\$p\"; else echo '- 0'; continue; fi
+        k=\$(du -sk \"\$s\" 2>/dev/null | cut -f1); echo \"\$t \${k:-0}\"; done")" ||
+        die "could not measure the paths on MN5"
+    local types=() i=0 t k rkb=0 lkb=0
+    while read -r t k; do
+        [ -n "$t" ] || continue
+        [[ "$k" =~ ^[0-9]+$ ]] || die "could not measure the paths on MN5 (got: $t $k)"
+        types[i]="$t"; i=$((i + 1)); rkb=$((rkb + k))
+    done <<< "$info"
+    [ "$i" -eq ${#clean[@]} ] || die "could not measure the paths on MN5 (got: $info)"
+    for d in "${clean[@]}"; do
+        if [ -e "$REPO/$d" ]; then lkb=$((lkb + $(du -sk "$REPO/$d" | cut -f1))); fi
+    done
+    local est=$((rkb > lkb ? rkb - lkb : 0))
+    local est_gb; est_gb="$(awk -v k="$est" 'BEGIN {printf "%.1f", k / 1048576}')"
+    echo "PULL_ESTIMATE_GB=$est_gb"
+    [ -n "$force" ] || [ "$est" -le $((HPC_COPY_GB * 1048576)) ] ||
+        die "about $est_gb GB to pull, above preferences.ask_before.copy_gb ($HPC_COPY_GB GB). Ask the user; with their go-ahead rerun with --force."
+
+    local failed=() rc out src dst
+    for i in "${!clean[@]}"; do
+        d="${clean[i]}"
+        if [ "${types[i]}" = - ]; then failed+=("$d (not found on MN5)"); continue; fi
+        if [ "${types[i]}" = d ]; then src="$d/"; dst="$REPO/$d/"; else src="$d"; dst="$REPO/$(dirname "$d")/"; fi
+        mkdir -p "$dst"
+        rc=0
+        out="$(quiet rsync -az --stats -e "ssh ${SSH_OPTS[*]}" "$HOST:$HPC_REMOTE_REPO/$src" "$dst")" || rc=$?
+        printf '%s\n' "$out" | grep -E "Number of regular files transferred|Total transferred file size" >&2 || true
+        if [ "$rc" -eq 0 ]; then echo "PULLED=$d"; else failed+=("$d (rsync exit $rc)"); fi
+    done
+    local latest logs="$REPO/${HPC_LOGS_DIR%/}"
+    latest="$(ls -t "$logs"/*.out "$logs"/*/*.out 2>/dev/null | head -1 || true)"
+    [ -z "$latest" ] || echo "LATEST_LOG=${latest#"$REPO"/}"
+    [ -z "$wandb" ] || note "upload offline runs with: wandb sync --sync-all ./${HPC_WANDB_DIR%/}"
+    [ ${#failed[@]} -eq 0 ] || die "pull failed for: ${failed[*]}"
+    return 0
+}
+
+cmd_run() {
+    [ $# -gt 0 ] || die "run needs a command"
+    guard_command "$*"
+    need project.remote_repo
+    remote "cd $(printf '%q' "$HPC_REMOTE_REPO") && $*"
+}
+
+cmd_transfer() {
+    [ $# -gt 0 ] || die "transfer needs a command"
+    guard_command "$*"
+    need ssh.transfer_host
+    quiet ssh "${SSH_OPTS[@]}" "$HPC_TRANSFER_HOST" "$*"
+}
+
+# --readonly before the command is the same as HPC_READONLY=1, but keeps the command line
+# starting with scripts/hpc/hpc (agent permission rules match on that prefix)
+if [ "${1:-}" = --readonly ]; then HPC_READONLY=1; shift; fi
+[ $# -gt 0 ] || usage 1
+sub="$1"; shift
+case "$sub" in
+    config) cmd_config "$@" ;;
+    push|submit|status|wait|cancel|pull|run|transfer|host|waiver)
+        need_files
+        "cmd_$sub" "$@" ;;
+    -h|--help|help) usage ;;
+    *) note "unknown command: $sub"; usage 1 ;;
+esac

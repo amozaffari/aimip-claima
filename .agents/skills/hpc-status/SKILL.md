@@ -1,25 +1,26 @@
 ---
 name: hpc-status
-description: Check SLURM job status on MareNostrum 5 (MN5) for aimip-claima runs and show the tail of a job's log. Use when asked how a job is doing, whether it finished or failed, or to see the MN5 queue, logs, budget or quota.
+description: Check SLURM job status on MareNostrum 5 (MN5) and show the tail of a job's log. Use when asked how a job is doing, whether it finished or failed, or to see the MN5 queue or logs.
 ---
 
 # Check jobs on MN5
 
+Follow `scripts/hpc/RULES.md`; `scripts/hpc/hpc config --raw` shows the settings.
+
 ```bash
-mn5 status                 # your queue
-mn5 status JOBID           # queue + sacct for the job + tail of its .out and .err
-mn5 status --all           # also every job of the last 24 h
-mn5 log JOBID [-n N] [--err]
-mn5 wait JOBID             # block until the job ends (<= 100 s; call again while PENDING/RUNNING)
-mn5 budget | quota | waits # CPU khours per account, disk quota, queue waits
+scripts/hpc/hpc status              # your queue + tail of the newest log
+scripts/hpc/hpc status JOBID        # queue + sacct for the job + tail of its .out and .err
+scripts/hpc/hpc status --all        # also every job of the last 24 h
+scripts/hpc/hpc status JOBID -n 200 # more log lines
+scripts/hpc/hpc wait JOBID          # block until the job ends (bounded; call again if not)
 ```
 
-aimip jobs are named `aimip-<model>` by default and write `slurm-<id>.out|.err` into their run
-directory (not the repo's `logs/`). `mn5 status JOBID` finds the log from the job's accounting.
+For a job id, `hpc` reads the log path SLURM recorded for the job (works for finished jobs too),
+else looks under the project's `logs_dir` (and one level below). Other files can be read with
+`scripts/hpc/hpc run 'tail -n 50 PATH'` (paths relative to the MN5 repo).
 
 Report the job state and exit code, elapsed time, and what the log shows (progress, the first
-real error). Report only what the tool printed: never estimate elapsed or waiting time. Common
-failures on MN5: download attempts in the job (compute nodes are offline: the model was not
-fetched beforehand on MN5ACC4), CUDA out of memory, a lock-file checksum mismatch (`aimip setup`
-refuses files that differ from `src/aimip/aimip.lock`). To stop a job: `mn5 cancel JOBID`, only
-your own and only if the user agrees.
+real error). Common failures: `ModuleNotFoundError` or download attempts (compute nodes are
+offline: something was not installed or staged), CUDA out of memory, a missing input file,
+`TIMEOUT` (raise `-t` or checkpoint more often). Cancelling (`scripts/hpc/hpc cancel JOBID`)
+needs the user's go-ahead.

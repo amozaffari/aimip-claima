@@ -1,16 +1,14 @@
 # esarchive reference
 
-Run the commands below on the transfer node: `mn5 transfer 'COMMAND'` (read-only filter: no rm, cp, mv, git, uv, pip, redirects; copies go through `mn5 archive`, see `mn5 archive help`).
+Run the commands below on the transfer node: `scripts/hpc/hpc transfer 'COMMAND'`.
 
-## What transfer2 is (checked 2026-10-07)
+## The transfer nodes
 
-- No internet (downloads must happen elsewhere: MN5ACC4 or the Mac).
-- No CPU-time limit (`ulimit -t unlimited`, unlike the 300 s limit on the login nodes), 48 cores,
-  250 GB RAM. Sees `/gpfs/scratch/bsc32/...` and `/gpfs/scratch/ehpc819/...`, so it can read the
-  archive and write straight to our scratch areas.
-- A Python with xarray works there (same RHEL 9.6); aimip-claima has no MN5 env yet, so use earth2's venv:
-  `/gpfs/projects/bsc32/$USER/git/earth2/.venv/bin/python`. Note: `mn5 transfer` refuses any command containing `/git/` (its read-only filter), so this path cannot be run through `mn5`; inspect files in a batch job or ask the user.
-- BSC's batch copy tools are on PATH: `dtcp`, `dtrsync` (for large copies, submitted as transfer
+- `transfer1.bsc.es` … `transfer4.bsc.es`; the only nodes where `/gpfs/archive` is mounted.
+- No internet access: downloads have to happen elsewhere.
+- No CPU-time limit (unlike the 300 s limit on the login nodes). They see `/gpfs/scratch/...`,
+  so they can read the archive and write straight to scratch.
+- BSC's batch copy tools are on PATH: `dtcp`, `dtrsync` (large copies, submitted as transfer
   jobs; prefer them over plain `cp` for TB-scale moves).
 
 ## Archive layout
@@ -34,8 +32,8 @@ recon/ecmwf/era5/
   daily_mean/, monthly_mean/, constant/, docs/, README files
 ```
 
-- `r1440x721` = the regular 0.25° grid (721 latitudes incl. both poles, 1440 longitudes): the same
-  grid Earth2Studio models use. `cds` = downloaded from the Copernicus Climate Data Store.
+- `r1440x721` = the regular 0.25° grid (721 latitudes incl. both poles, 1440 longitudes).
+  `cds` = downloaded from the Copernicus Climate Data Store.
 - Variable names follow CMOR-style short names, not ERA5 short names: `tas` (2 m temperature),
   `psl` (mean sea level pressure), `ps` (surface pressure), `uas`/`vas` (10 m wind), `tdps`
   (2 m dewpoint), `ts` (skin temperature), `prw` (total column water vapour), `clwvi` (total
@@ -60,9 +58,12 @@ ls /gpfs/archive/bsc32/esarchive/recon/ecmwf/era5/1hourly | sed -E "s/[0-9]+-r14
 ls /gpfs/archive/bsc32/esarchive/recon/ecmwf/era5/1hourly | grep -E "^ta[0-9]+-" | sed -E "s/ta([0-9]+)-.*/\1/" | sort -n
 # coverage and size of one variable
 d=/gpfs/archive/bsc32/esarchive/recon/ecmwf/era5/1hourly/tas-r1440x721cds; ls $d | head -1; ls $d | tail -1; ls $d | wc -l; du -sh $d
-# inspect a file's variables, dims and time axis
-/gpfs/projects/bsc32/$USER/git/earth2/.venv/bin/python -c "import xarray as xr; print(xr.open_dataset('<file>'))"
 ```
+
+To look inside a file (variables, dimensions, time axis), read only its header, e.g. with a
+Python environment of yours on scratch that has xarray:
+`<venv>/bin/python -c "import xarray as xr; print(xr.open_dataset('<file>'))"`. Anything more
+than reading metadata belongs in a batch job on the copied data.
 
 If `find` is unavoidable, bound it: `timeout 120 find <dir> -maxdepth 3 -iname "*<name>*"`.
 
@@ -74,9 +75,9 @@ copy jobs is fine. Anything that processes the data runs afterwards in a normal 
 the copy.
 
 Always **measure the size before copying** and report it to the user, with the destination and
-the free space there (`bsc_quota`; ehpc819 scratch ~35 TB free, bsc32 group scratch ~97% full,
-ehpc819 projects only 1 TB). Copy only the months/levels needed, never a whole esarchive variable
-directory (they go back to 1940 and are TB-scale).
+the free space there (`bsc_quota`; group scratch areas are often close to full). Copy only the
+months/levels needed, never a whole esarchive variable directory (they go back to 1940 and are
+TB-scale).
 
 ```bash
 # size of a selection (no copy)
@@ -102,15 +103,15 @@ dtcancel <jobid>          # cancel one
   size and readable permissions, but reading them fails with `cp: error reading ...: Permission
   denied`, leaving a partial copy. Check before copying:
   `/gpfs/apps/TRANSFER/DT/bin/hsmFileState <file>` prints `migrated` (on tape) or `resident`.
-  In October 2026, 1,688 of 2,578 ERA5 monthly files needed for the EWB pilot were migrated; our
-  account could not recall them (files owned by another user, group `earth`), so a recall has to
-  be requested from BSC support / the esarchive maintainers. Count migrated files in a selection
-  before submitting copies and tell the user.
+  A regular user usually cannot recall migrated files owned by someone else: the recall has to
+  be requested from BSC support / the esarchive maintainers, and a large selection can be mostly
+  on tape. Count migrated files in a selection before submitting copies and tell the user.
 - When building a file list in a shell chain, a final failing `ls` (month not in the archive)
   makes `$(...)` return non-zero and stops an `&&` chain: append `; true` inside the substitution.
 
-In the earth2 repo (not this one) the ERA5 copy is scripted: `scripts/transfer/copy_esarchive_era5.sh
-<months file> [--dry-run]` (run on transfer2 from the repo) submits one `dtcp` job per variable
-directory into `/gpfs/scratch/ehpc819/$USER/earth2_ewb/esarchive/era5/`, mirroring the
-archive layout; `--dry-run` prints the per-directory plan and total size without submitting.
+## Report back
 
+For each dataset found: full path, variable/level naming, grid, time resolution, first and last
+month, file count and size, the share of files on tape, and any gaps or known issues. When the
+user wants data copied, propose a destination on their scratch, estimate the volume and check
+free space first.
