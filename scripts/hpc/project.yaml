@@ -1,0 +1,88 @@
+# skills4mn5 project settings for aimip-claima on MareNostrum 5. Committed and shared: paths use
+# the storage names from each person's ~/.config/skills4mn5/user.yaml, never a literal username.
+# Override per person under projects.aimip-claima in user.yaml.
+
+name: aimip-claima
+
+# This project's copy on MN5; code runs from here
+remote_repo: "{projects}/git/aimip-claima"
+local_repo:
+
+# Python venv with the aimip CLI on MN5 (not read by hpc; for the agent and job scripts)
+venv: "{projects}/aimip/venv"
+
+# Slurm output of aimip runs: one subdirectory per run (outside the repo copy)
+logs_dir: "{scratch}/aimip-runs"
+wandb_dir: wandb
+
+# Never pushed to MN5
+push_exclude:
+  - "__pycache__/"
+  - "*.pyc"
+  - ".git/"
+  - ".venv/"
+  - "wandb/"
+  - "logs/"
+  - "outputs/"
+  - "*.zarr"
+  - "*.nc"
+  - "*.grib"
+  - "*.npy"
+  - "*.pt"
+  - "*.ckpt"
+  - ".DS_Store"
+  - ".pytest_cache/"
+  - ".benchmarks/"
+  - "*.egg-info/"
+  - "build/"
+  - "dist/"
+  - ".env"
+  - "*.env"
+  - "*.key"
+  - "*.token"
+  - "*.pem"
+  - "*credentials*.json"
+  - ".secrets/"
+  - ".hermes/"
+  - ".claude/settings.local.json"
+  - ".agents/private/"
+
+# EuroHPC allocation for this project (long queue acc_ehpc)
+account: ehpc827
+partition:
+
+# Launch scripts in the repo: the MN5 inference scaling benchmark (bench/mn5-scaling/README.md).
+# Regular aimip runs are submitted by the aimip CLI itself (`aimip submit`), not through hpc.
+jobs:
+  scal-g1:
+    script: bench/mn5-scaling/job-g1.sh
+    usage: "PREFIX UNITS LABEL [NDIRS], e.g. scal-ace 32 ace-strong-g1"
+    needs: run dirs prepared with bench/mn5-scaling/prep.sh on a login node; code pushed
+  scal-g2:
+    script: bench/mn5-scaling/job-g2.sh
+    usage: "PREFIX UNITS LABEL [NDIRS], e.g. scal-ace 32 ace-strong-g2"
+    needs: run dirs prepared with bench/mn5-scaling/prep.sh on a login node; code pushed
+  scal-g4:
+    script: bench/mn5-scaling/job-g4.sh
+    usage: "PREFIX UNITS LABEL [NDIRS], e.g. scal-ace 32 ace-strong-g4"
+    needs: run dirs prepared with bench/mn5-scaling/prep.sh on a login node; code pushed
+  scal-g8:
+    script: bench/mn5-scaling/job-g8.sh
+    usage: "PREFIX UNITS LABEL [NDIRS], e.g. scal-ace 32 ace-strong-g8"
+    needs: run dirs prepared with bench/mn5-scaling/prep.sh on a login node; code pushed
+  scal-g16:
+    script: bench/mn5-scaling/job-g16.sh
+    usage: "PREFIX UNITS LABEL [NDIRS], e.g. scal-ace 32 ace-strong-g16"
+    needs: run dirs prepared with bench/mn5-scaling/prep.sh on a login node; code pushed
+  scal-g32:
+    script: bench/mn5-scaling/job-g32.sh
+    usage: "PREFIX UNITS LABEL [NDIRS], e.g. scal-ace 32 ace-strong-g32"
+    needs: run dirs prepared with bench/mn5-scaling/prep.sh on a login node; code pushed
+  scal-g64:
+    script: bench/mn5-scaling/job-g64.sh
+    usage: "PREFIX UNITS LABEL [NDIRS], e.g. scal-ace 64 ace-weak-g64 128"
+    needs: run dirs 0..127 prepared with bench/mn5-scaling/prep.sh and prep2.sh; code pushed
+  scal-g128:
+    script: bench/mn5-scaling/job-g128.sh
+    usage: "PREFIX UNITS LABEL [NDIRS], e.g. scal-ace 128 ace-weak-g128 128"
+    needs: run dirs 0..127 prepared with bench/mn5-scaling/prep.sh and prep2.sh; code pushed
