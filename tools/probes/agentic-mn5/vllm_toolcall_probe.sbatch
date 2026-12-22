@@ -28,14 +28,15 @@ nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader | head -4
 
 # Which tool-call parsers does this vLLM offer?
 singularity exec --nv --env LD_LIBRARY_PATH=/.singularity.d/libs "$ROOTFS" \
-  python3 -c "from vllm.entrypoints.openai.tool_parsers import ToolParserManager as M; print('TOOL_PARSERS=' + ','.join(sorted(M.tool_parsers.keys())))" \
+  python3 -c "from vllm.tool_parsers import ToolParserManager as M; print('TOOL_PARSERS=' + ','.join(sorted(M.list_registered())))" \
   > "$DIR/parsers_$J.txt" 2>&1 || true
 echo "--- parsers ---"
 tail -3 "$DIR/parsers_$J.txt"
 
+PREF=${1:-qwen4}
 PARSERS=$(grep -h '^TOOL_PARSERS=' "$DIR/parsers_$J.txt" | head -1 | cut -d= -f2-)
 PARSER=""
-for p in hermes qwen3_coder qwen3_xml qwen25; do
+for p in "$PREF" qwen4 qwen3_coder qwen3_xml hermes; do
   case ",$PARSERS," in *",$p,"*) PARSER=$p; break ;; esac
 done
 if [ -z "$PARSER" ]; then
