@@ -720,8 +720,10 @@ cmd_push() {
     done
 
     # --checksum on every push, dry run or not: a dry run compares contents and lists exactly
-    # the files the real push sends (without it, same-size same-mtime files go unnoticed)
-    local args=(-az --checksum --itemize-changes --stats -e "ssh ${SSH_OPTS[*]}")
+    # the files the real push sends (without it, same-size same-mtime files go unnoticed).
+    # --no-times: timestamps are not compared or copied, so a file whose content is unchanged
+    # is not listed again just because another checkout gave it a different mtime
+    local args=(-az --no-times --checksum --itemize-changes --stats -e "ssh ${SSH_OPTS[*]}")
     local ex
     set -f
     for ex in $HPC_PUSH_EXCLUDES; do args+=(--exclude="$ex"); done

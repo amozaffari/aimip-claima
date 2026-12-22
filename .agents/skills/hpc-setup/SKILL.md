@@ -54,7 +54,8 @@ blocks; quote times and values starting with `*` or `{`).
      `default_job` if there is an obvious one. `#SBATCH --output` lines give `logs_dir`.
    - `push_exclude`: the template's list plus the project's data or output directories.
    - `account`: only if the project normally charges a specific allocation.
-   Tell the user to commit `scripts/hpc/project.yaml`.
+   `scripts/hpc/project.yaml` is committed and shared: ask the user to commit it (do not commit
+   it yourself unless they ask).
 8. Run `scripts/hpc/hpc config` again until there is no `MISSING=` or `PROBLEM=`.
 
 ## Test and finish

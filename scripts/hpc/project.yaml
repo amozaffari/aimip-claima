@@ -44,7 +44,7 @@ push_exclude:
   - "*credentials*.json"
   - ".secrets/"
   - ".hermes/"
-  - ".claude/settings.local.json"
+  - ".claude/"  # local agent settings, hooks and skills; no agents run on MN5
   - ".agents/private/"
 
 # EuroHPC allocation for this project (long queue acc_ehpc)
