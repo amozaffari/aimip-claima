@@ -163,4 +163,46 @@ the final answer. mn5llms `graders.py` + `report` produce the per-model table; t
 
 ## Probe results (M0, 2026-12-22)
 
-Filled in after the run; scripts are in `tools/probes/agentic-mn5/`.
+All on MN5 ACC H100 nodes, account `ehpc1164`, qos `acc_ehpc`, under a 5-job waiver
+(`w-20261222-134559`); scripts in `tools/probes/agentic-mn5/`, logs on GPFS under
+`/gpfs/projects/bsc32/$USER/aimip-claima-probes/logs/`.
+
+1. **Two nodes in one job: TCP works** (job 50397318, 2 nodes, 22 s). Nodes `as02r4b03` and
+   `as02r4b05` (10.2.102.x); node A connected to a listener on node B by hostname
+   (`CONNECT_OK hostname as02r4b05 b'PONG PING'`; the listener saw the connection from
+   10.2.102.99). Node names can be read with `srun --ntasks-per-node=1 hostname` (no `scontrol`
+   permission needed). The second (IP) connect attempt got a connection reset only because the
+   single-shot listener had already closed — it shows the host is reachable on that IP, not a
+   block. → Node A ⇄ node B inside a job is a normal TCP network.
+2. **Two separate jobs: only same-node verified** (jobs 50397341 listen / 50397343 connect).
+   The scheduler co-located both 1-GPU jobs on the same node (`as02r1b19`), so the connection
+   succeeded trivially; different nodes across jobs were **not** tested. → keep the 2-node
+   single-job design as the default; cross-job reachability is still an open question.
+3. **`sbatch` from a compute node works** (job 50397350, Slurm 25.05.9). It submitted a nested
+   job (50397703, `SBATCH_RC=0`) which ran on another node (`as01r3b06`) and completed
+   (`NESTED_JOB_OK`). → an aimip tool server on a compute node can submit climate runs itself.
+4. **vLLM tool calling for Qwen4: model yes, parser no (yet)** (job 50397352, 1 node × 4 H100,
+   rootfs `vllm-rootfs`, vLLM `0.1.dev26393+gf247de72b`, ready in ~420 s). With
+   `--enable-auto-tool-choice --tool-call-parser hermes` the model produced a **correct** call
+   in Qwen's XML syntax (`<tool_call> <function=aimip_plan> <parameter=model> ace2-era5
+   <parameter=start> 1979-01-01 <parameter=length> 1y <parameter=name> my-first-year`), but vLLM
+   returned it as message text (`tool_calls` empty) — `hermes` is not the right parser. This
+   vLLM offers a dedicated **`qwen4`** parser (`Qwen4EngineToolParser`, same engine as
+   `qwen3_coder`), plus `qwen3_coder`, `qwen3_xml`, `inkling`, `hermes` and ~60 more
+   (`ToolParserManager.list_registered()`). Next run: `--tool-call-parser qwen4` (not yet
+   confirmed live; offline parsing of the captured answer was inconclusive — the engine
+   adapters need a real request/tokenizer context).
+5. **Bonus: vLLM can execute MCP tools server-side.** This rootfs has
+   `vllm.entrypoints.mcp.tool_server` (`MCPToolServer`, `init_tool_server`) and the `mcp`
+   package installed; it connects to MCP servers at `http://<host:port>/sse` (server arg
+   `tool_server`, `FrontendArgs.tool_server`) and runs the tool loop inside vLLM for the OpenAI
+   **Responses** API (`/v1/responses`, `tools: [{"type":"mcp","server_label": ...}]`). That is
+   the "LLM server calls the tool directly" shape natively — worth a follow-up probe once aimip
+   can serve its MCP tools over SSE (it is stdio-only today, and its MCP package may expose
+   `sse_app`).
+
+**Assessment.** In-job TCP and `sbatch` from a compute node both work, so the two-node single-job
+topology is sound and node B can submit climate runs (submit mode). The model-side blocker is
+only the parser name (`qwen4`, pending one ~10 min confirmation job). The vLLM MCP tool server
+opens a smaller-parts alternative to a custom agent server; the grant gate (section C) is needed
+either way because vLLM would then call the tools without any human in the loop.

@@ -8,7 +8,7 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gres=gpu:1
-#SBATCH --cpus-per-task=1
+#SBATCH --cpus-per-task=20
 #SBATCH --time=00:05:00
 #SBATCH --output=/gpfs/projects/bsc32/%u/aimip-claima-probes/logs/%x-%j.out
 set -uo pipefail
@@ -25,7 +25,7 @@ cat > "$DIR/nested_job.sbatch" <<'SB'
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gres=gpu:1
-#SBATCH --cpus-per-task=1
+#SBATCH --cpus-per-task=20
 #SBATCH --time=00:02:00
 #SBATCH --output=/gpfs/projects/bsc32/%u/aimip-claima-probes/logs/nested-%j.out
 echo "NESTED_JOB_OK host=$(hostname) job=${SLURM_JOB_ID} from_job=${SLURM_JOB_ID}"
