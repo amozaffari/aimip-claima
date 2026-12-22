@@ -34,6 +34,17 @@ push_exclude:
   - "*.pt"
   - "*.ckpt"
   - ".DS_Store"
+  # Secrets and personal settings: never pushed. hpc always excludes these itself, whatever this
+  # list says; keep them here too so the exclusion is visible and `hpc config` shows it.
+  - ".env"
+  - "*.env"
+  - ".secrets/"
+  - "*.key"
+  - "*.pem"
+  - "*.p12"
+  - "*.token"
+  - "*credentials*.json"
+  - "scripts/hpc/user.yaml"
 
 # Optional: the allocation this project normally charges (must be in the user's allocations;
 # empty = the user's allocations.default), and the partition if not the user's

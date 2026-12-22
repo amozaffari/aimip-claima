@@ -2,7 +2,7 @@
 # hpc: drive MareNostrum 5 from the local machine (sync code, submit and watch jobs, pull logs,
 # search the esarchive). Works the same for a person, a CI job or any coding agent.
 #
-#   scripts/hpc/hpc push [--dry-run] (--all | PATH...)
+#   scripts/hpc/hpc push [--dry-run] [--delete] (--all | PATH...)
 #   scripts/hpc/hpc submit [-A acct] [-q queue|debug|long|interactive] [-t time] [-J name] [--force] [--approved] [--dry-run] [JOB | SCRIPT] [ARGS...]
 #   scripts/hpc/hpc waiver start --task TEXT --jobs N [--until WHEN] [--max-time T] [--max-nodes N] [--account A[,B]]
 #   scripts/hpc/hpc waiver [status] | end [--reason TEXT] | list [--all]
@@ -136,6 +136,9 @@ HPC_LOGS_DIR="$(cfg project.logs_dir logs)"
 HPC_WANDB_DIR="$(cfg project.wandb_dir wandb)"
 HPC_PUSH_EXCLUDES="$(cfg_list project.push_exclude)"
 [ -n "$HPC_PUSH_EXCLUDES" ] || HPC_PUSH_EXCLUDES='__pycache__/ *.pyc .git/ .venv/ wandb/ logs/ outputs/ *.zarr *.nc *.npy *.pt *.ckpt .DS_Store'
+# Always excluded from push, whatever the project's push_exclude says: secrets and personal
+# settings must not reach MN5 by accident (a project list may be incomplete or missing them).
+HPC_PUSH_EXCLUDES="$HPC_PUSH_EXCLUDES .env *.env .secrets .secrets/ *.key *.pem *.p12 *.pfx *.token *.jks *credentials*.json *.kdbx *.ppk .git-credentials .netrc .npmrc .pypirc .ssh/ id_rsa* id_ed25519* id_ecdsa* id_dsa* scripts/hpc/user.yaml"
 HPC_USER="$(cfg user)"
 HPC_PARTITION="$(cfg project.partition "$(cfg slurm.partition acc)")"
 HPC_DEBUG_MAX_MIN="$(cfg slurm.debug_max_minutes 120)"
@@ -690,11 +693,12 @@ cmd_config() {
 }
 
 cmd_push() {
-    local dry="" all="" paths=() p
+    local dry="" all="" delete="" paths=() p
     while [ $# -gt 0 ]; do
         case "$1" in
             --dry-run|-n) dry=1 ;;
             --all) all=1 ;;
+            --delete) delete=1 ;;
             -h|--help) usage ;;
             -*) die "unknown push option: $1" ;;
             *) paths+=("$1") ;;
@@ -715,14 +719,18 @@ cmd_push() {
         rel+=("$r")
     done
 
-    local args=(-az --itemize-changes -e "ssh ${SSH_OPTS[*]}")
+    # --checksum on every push, dry run or not: a dry run compares contents and lists exactly
+    # the files the real push sends (without it, same-size same-mtime files go unnoticed)
+    local args=(-az --checksum --itemize-changes --stats -e "ssh ${SSH_OPTS[*]}")
     local ex
     set -f
     for ex in $HPC_PUSH_EXCLUDES; do args+=(--exclude="$ex"); done
     set +f
+    # --delete removes files on the MN5 copy that are no longer local, inside the pushed paths;
+    # files excluded by push_exclude (and the always-excluded secrets) are kept
+    [ -n "$delete" ] && args+=(--delete)
     if [ -n "$dry" ]; then
-        # A dry run compares contents, so it lists exactly the files that differ from the remote copy
-        args+=(--dry-run --checksum)
+        args+=(--dry-run)
     else
         # Create the remote copy on the first push, in the same connection
         args+=(--rsync-path="mkdir -p $(printf '%q' "$HPC_REMOTE_REPO") && rsync")
@@ -730,11 +738,26 @@ cmd_push() {
 
     pick_host
     cd "$REPO"
+    # Capture rsync's output (the itemized file list and its --stats block) so the counts can
+    # be printed as PUSH_FILES= and PUSH_BYTES= lines for scripts and agents
+    local out="" rc=0
     if [ -n "$all" ]; then
-        quiet rsync "${args[@]}" ./ "$HOST:$HPC_REMOTE_REPO/"
+        if out="$(quiet rsync "${args[@]}" ./ "$HOST:$HPC_REMOTE_REPO/")"; then rc=0; else rc=$?; fi
     else
-        quiet rsync "${args[@]}" --relative "${rel[@]}" "$HOST:$HPC_REMOTE_REPO/"
+        if out="$(quiet rsync "${args[@]}" --relative "${rel[@]}" "$HOST:$HPC_REMOTE_REPO/")"; then rc=0; else rc=$?; fi
     fi
+    [ -z "$out" ] || printf '%s\n' "$out"
+    [ "$rc" -eq 0 ] || exit "$rc"
+    printf '%s\n' "$out" | awk '
+        /^Number of (regular )?files transferred:/ { n = $NF; gsub(/,/, "", n) }
+        /^Total transferred file size:/ {
+            v = $5; u = $6; gsub(/,/, "", v); m = 1
+            if (u ~ /^K/) m = 1024
+            else if (u ~ /^M/) m = 1048576
+            else if (u ~ /^G/) m = 1073741824
+            b = int(v * m)
+        }
+        END { printf "PUSH_FILES=%d\nPUSH_BYTES=%d\n", n, b }'
     [ -n "$dry" ] && note "dry run: nothing was transferred" || true
 }
 
@@ -946,7 +969,8 @@ cmd_status() {
     need project.remote_repo
     local repo_q
     repo_q="$(printf '%q' "$HPC_REMOTE_REPO")"
-    local s="echo '== queue'; squeue $(squeue_user) --format='%.10i %.10P %.25j %.9T %.10M %.6D %R'"
+    local s
+    s="echo '== queue'; squeue $(squeue_user) --format='%.10i %.10P %.25j %.9T %.10M %.6D %R'"
     if [ -n "$all" ]; then
         s="$s; echo '== last 24 h'; sacct $(sacct_user) -S now-1days -X --format=JobID,JobName%25,QOS,State,ExitCode,Elapsed,Start,End"
     fi

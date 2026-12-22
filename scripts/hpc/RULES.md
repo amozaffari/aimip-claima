@@ -46,6 +46,8 @@ go below the marker.
 ## Code on MN5
 
 - Push only the files a change needs. The whole tree (`push --all`) only when the user asks.
+- Secrets are never pushed: `hpc push` always excludes `.env`, `*.env`, `.secrets/`, `*.key`,
+  `*.pem`, `*.token`, credential files and `scripts/hpc/user.yaml`, whatever `push_exclude` lists.
 - If a file on MN5 differs in parts you did not change, someone else edited it: compare and ask
   before overwriting.
 - Environments, logs, outputs, weights and data are never pushed.
@@ -95,7 +97,7 @@ go below the marker.
   waiver covers jobs up to `ask_before.hours` and `ask_before.nodes`.
 - Copying or pulling more than `ask_before.copy_gb` GB. `hpc pull` refuses such pulls; add
   `--force` only after the user agreed to that size.
-- Cancelling a job, deleting anything on MN5, `push --all`.
+- Cancelling a job, deleting anything on MN5 (`push --delete`), `push --all`.
 - Writing outside the project's remote copy and the user's `storage` areas.
 
 ## Commands that need the user's go-ahead
