@@ -181,28 +181,27 @@ All on MN5 ACC H100 nodes, account `ehpc1164`, qos `acc_ehpc`, under a 5-job wai
 3. **`sbatch` from a compute node works** (job 50397350, Slurm 25.05.9). It submitted a nested
    job (50397703, `SBATCH_RC=0`) which ran on another node (`as01r3b06`) and completed
    (`NESTED_JOB_OK`). → an aimip tool server on a compute node can submit climate runs itself.
-4. **vLLM tool calling for Qwen4: model yes, parser no (yet)** (job 50397352, 1 node × 4 H100,
-   rootfs `vllm-rootfs`, vLLM `0.1.dev26393+gf247de72b`, ready in ~420 s). With
-   `--enable-auto-tool-choice --tool-call-parser hermes` the model produced a **correct** call
-   in Qwen's XML syntax (`<tool_call> <function=aimip_plan> <parameter=model> ace2-era5
-   <parameter=start> 1979-01-01 <parameter=length> 1y <parameter=name> my-first-year`), but vLLM
-   returned it as message text (`tool_calls` empty) — `hermes` is not the right parser. This
-   vLLM offers a dedicated **`qwen4`** parser (`Qwen4EngineToolParser`, same engine as
-   `qwen3_coder`), plus `qwen3_coder`, `qwen3_xml`, `inkling`, `hermes` and ~60 more
-   (`ToolParserManager.list_registered()`). Next run: `--tool-call-parser qwen4` (not yet
-   confirmed live; offline parsing of the captured answer was inconclusive — the engine
-   adapters need a real request/tokenizer context).
-5. **Bonus: vLLM can execute MCP tools server-side.** This rootfs has
-   `vllm.entrypoints.mcp.tool_server` (`MCPToolServer`, `init_tool_server`) and the `mcp`
-   package installed; it connects to MCP servers at `http://<host:port>/sse` (server arg
-   `tool_server`, `FrontendArgs.tool_server`) and runs the tool loop inside vLLM for the OpenAI
-   **Responses** API (`/v1/responses`, `tools: [{"type":"mcp","server_label": ...}]`). That is
-   the "LLM server calls the tool directly" shape natively — worth a follow-up probe once aimip
-   can serve its MCP tools over SSE (it is stdio-only today, and its MCP package may expose
-   `sse_app`).
+4. **vLLM tool calling for Qwen4: confirmed with `--tool-call-parser qwen4`** (job 50397352 with
+   `hermes`: model emitted a correct call in Qwen's XML syntax but vLLM returned it as text;
+   job 50446163 on `acc_debug` with `qwen4`: **`tool_calls` populated** — `aimip_plan` with
+   `{"model": "ace2-era5", "start": "1979-01-01", "length": "1y", "name": "my-first-year"}`,
+   valid JSON; a second turn with the tool result came back as a proper final answer; ready in
+   ~345 s). vLLM `0.1.dev26393+gf247de72b`, rootfs `vllm-rootfs`.
+5. **vLLM MCP tool server: plumbing works, Qwen4 does not drive it yet** (job 50447605):
+   vLLM accepts `--tool-server 127.0.0.1:45700`, connects to an MCP server over SSE
+   (`MCPServer("aimip_probe")` from the rootfs's mcp 2.x), logs
+   `MCPToolServer initialized with tools: ['aimip_probe']`, and `/v1/responses` with
+   `tools: [{"type": "mcp", "server_label": "aimip_probe"}]` returns 200. But the answer was
+   plain reasoning text that ran to `max_output_tokens` (1024) with **no `mcp_call`**, and
+   `usage.input_tokens` was only 50 — the model never saw the tool schema in its prompt (the
+   namespace-tool injection is harmony/gpt-oss oriented). → not usable with Qwen4 out of the
+   box; the custom agent loop remains the path, or a prompt-level injection layer would be
+   needed.
 
 **Assessment.** In-job TCP and `sbatch` from a compute node both work, so the two-node single-job
-topology is sound and node B can submit climate runs (submit mode). The model-side blocker is
-only the parser name (`qwen4`, pending one ~10 min confirmation job). The vLLM MCP tool server
-opens a smaller-parts alternative to a custom agent server; the grant gate (section C) is needed
-either way because vLLM would then call the tools without any human in the loop.
+topology is sound and node B can submit climate runs (submit mode). Tool calling works with
+`--tool-call-parser qwen4` (valid `tool_calls`, correct arguments, working second turn). vLLM's
+own MCP tool server registers the server but does not surface its tools to Qwen4 in this
+nightly, so the custom agent loop (M3) stays the plan; the vLLM-native MCP route needs a
+different model or a prompt-injection layer before it is an option. The grant gate (section C)
+is needed either way because the agent calls tools without a human in the loop.

@@ -8,7 +8,8 @@ Small Slurm jobs on MN5 ACC that answer the open questions in
 | `two_node_probe.sbatch` | TCP between the two nodes of ONE job | **works** by hostname (job 50397318, as02r4b03 → as02r4b05) |
 | `cross_job_probe.sbatch listen` + `connect` | TCP between TWO separate jobs | only same-node verified (both landed on as02r1b19); different nodes untested |
 | `sbatch_from_compute_probe.sbatch` | can a compute node call `sbatch` | **works** (Slurm 25.05.9; nested job ran on another node) |
-| `vllm_toolcall_probe.sbatch` | vLLM tool calling for Qwen4 on the rootfs | model emits valid Qwen XML call; `--tool-call-parser hermes` does not parse it. Use `--tool-call-parser qwen4` (next run) |
+| `vllm_toolcall_probe.sbatch` | vLLM tool calling for Qwen4 on the rootfs | **works with `--tool-call-parser qwen4`**: valid `tool_calls`, correct arguments, second turn answers (job 50446163; `hermes` did not parse: 50397352) |
+| `vllm_mcp_probe.sbatch` | vLLM MCP tool server (Responses API, `--tool-server`) with Qwen4 | vLLM connects to the SSE MCP stub (`MCPToolServer initialized with tools: ['aimip_probe']`); `/v1/responses` 200 but no `mcp_call` — tool schema not in the prompt (job 50447605) |
 | `offline_parser_check.py` | run vLLM tool parsers over a captured answer without a GPU | usability test for `qwen4`/`qwen3_coder`/`qwen3_xml`/`hermes` |
 
 Logs and responses from the run are on GPFS under
