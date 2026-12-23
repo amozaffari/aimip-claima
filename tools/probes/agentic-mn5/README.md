@@ -10,6 +10,7 @@ Small Slurm jobs on MN5 ACC that answer the open questions in
 | `sbatch_from_compute_probe.sbatch` | can a compute node call `sbatch` | **works** (Slurm 25.05.9; nested job ran on another node) |
 | `vllm_toolcall_probe.sbatch` | vLLM tool calling for Qwen4 on the rootfs | **works with `--tool-call-parser qwen4`**: valid `tool_calls`, correct arguments, second turn answers (job 50446163; `hermes` did not parse: 50397352) |
 | `vllm_mcp_probe.sbatch` | vLLM MCP tool server (Responses API, `--tool-server`) with Qwen4 | vLLM connects to the SSE MCP stub (`MCPToolServer initialized with tools: ['aimip_probe']`); `/v1/responses` 200 but no `mcp_call` — tool schema not in the prompt (job 50447605) |
+| `vllm_agent_demo_serve.sbatch` + `agent_loop_demo.py` | end-to-end: Qwen4 on MN5 drives the aimip MCP tools through a local agent loop | **works** (job 50471329): model called `plan {"model": "ace2-era5", "start": "1979-01-01", "length": "1y", "name": "demo"}`, got digest `5e00d32a998d`, and answered with the plan card |
 | `offline_parser_check.py` | run vLLM tool parsers over a captured answer without a GPU | usability test for `qwen4`/`qwen3_coder`/`qwen3_xml`/`hermes` |
 
 Logs and responses from the run are on GPFS under

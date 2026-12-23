@@ -205,3 +205,13 @@ own MCP tool server registers the server but does not surface its tools to Qwen4
 nightly, so the custom agent loop (M3) stays the plan; the vLLM-native MCP route needs a
 different model or a prompt-injection layer before it is an option. The grant gate (section C)
 is needed either way because the agent calls tools without a human in the loop.
+
+6. **End-to-end demo works** (job 50471329 on `acc_debug`, 2026-12-23): Qwen4 served on MN5
+   (4×H100, `--tool-call-parser qwen4`, SSH tunnel to the laptop) driven by the local agent loop
+   `agent_loop_demo.py` with the tools taken from `aimip mcp`'s `list_tools` (10 tools). The
+   model called `plan {"model": "ace2-era5", "start": "1979-01-01", "length": "1y",
+   "name": "demo"}`; the real `aimip plan` tool returned `ok=true`, digest `5e00d32a998d` and the
+   plan card (1460 steps, forcing amip-hist, 39 inputs / ~20.5 GiB to fetch); the model's final
+   answer summarised the card correctly. The same session on the host MCP client (no model)
+   gave `models`/`show`/`plan` ok=true and a structured `ok=false` error for an unknown model —
+   the MCP tool contract holds with the real `mcp==1.29.0` SDK after the `_wrap_mcp_call` fix.
