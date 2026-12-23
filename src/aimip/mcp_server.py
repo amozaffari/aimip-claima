@@ -408,8 +408,14 @@ class McpToolset:
 
 
 def _wrap_mcp_call(fn: Any) -> Any:
-    """Wrap a `McpToolset` method so `AimipError` serializes cleanly as structured JSON for MCP clients."""
+    """Wrap a `McpToolset` method so `AimipError` serializes cleanly as structured JSON for MCP clients.
+
+    The wrapper keeps the method's parameters for the MCP input schema but declares a plain `dict`
+    return: FastMCP checks the returned envelope against the wrapped method's own return annotation
+    (e.g. `list[dict]` for `models`) and would reject every call with a validation error.
+    """
     import functools
+    import inspect
 
     @functools.wraps(fn)
     def _wrapped(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -420,6 +426,7 @@ def _wrap_mcp_call(fn: Any) -> Any:
             enrich_error(exc)
             return {"aimip": "1", "ok": False, "error": exc.to_dict()}
 
+    _wrapped.__signature__ = inspect.signature(fn).replace(return_annotation=dict)  # type: ignore[attr-defined]
     return _wrapped
 
 

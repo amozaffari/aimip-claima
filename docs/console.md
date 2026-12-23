@@ -43,7 +43,8 @@ looks at.
 installed in the container image and by `install/install-native.sh` (from `container/requirements-agent.txt`); in a
 manual venv, install it from the checkout (`pip install -c container/constraints.txt -r container/requirements-agent.txt`).
 Runs proposed through MCP are approved in your terminal with
-`aimip approve <digest prefix>` (twice for models that prepare inputs).
+`aimip approve <digest prefix>` (twice for models that prepare inputs). For running the image as an
+agent tool (mounts, MCP host configuration, smoke check), see [container-tool.md](container-tool.md).
 
 ## Web UI (`aimip ui`)
 

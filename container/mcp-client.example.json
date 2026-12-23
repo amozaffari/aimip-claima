@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "aimip-claima": {
+      "command": "docker",
+      "args": [
+        "run", "--rm", "-i", "--network", "none",
+        "-v", "/path/to/aimip-data:/data:ro",
+        "-v", "/path/to/aimip-runs:/runs",
+        "-v", "/path/to/aimip-state:/state",
+        "-e", "AIMIP_DATA=/data",
+        "-e", "AIMIP_STATE=/state",
+        "-e", "AIMIP_SITE_CONFIG=/config/site.json",
+        "-v", "/path/to/site.json:/config/site.json:ro",
+        "ghcr.io/claima-eu/aimip-claima:1.4.0",
+        "mcp"
+      ]
+    }
+  }
+}

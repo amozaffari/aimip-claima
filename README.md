@@ -145,6 +145,7 @@ MareNostrum 5 and LUMI-G. Project directories on those machines are group-writab
 | [troubleshooting.md](docs/troubleshooting.md) | error messages and what to do |
 | [slurm-and-paths.md](docs/slurm-and-paths.md) | job scripts, wall time, run directories, path rules |
 | [console.md](docs/console.md), [agent.md](docs/agent.md) | approvals, the assistant, the MCP server, the web interface |
+| [container-tool.md](docs/container-tool.md) | running the container image as an agent tool: MCP host config, mounts, smoke check |
 | [testing.md](docs/testing.md) | how the installations were tested |
 | [development.md](docs/development.md) | code layout, tests, the lock file, adding a model |
 
