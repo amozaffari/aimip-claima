@@ -33,6 +33,7 @@ from .grants import (
     end_grant,
     hms_to_seconds,
     list_grants,
+    record_audit_event,
     start_grant,
 )
 from .core import (
@@ -97,6 +98,7 @@ __all__ = [
     "execute_tty_plan_flow",
     "hms_to_seconds",
     "list_grants",
+    "record_audit_event",
     "start_grant",
     "format_bytes",
     "has_state_approval",

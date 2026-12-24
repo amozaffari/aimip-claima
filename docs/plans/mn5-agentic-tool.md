@@ -150,11 +150,15 @@ the final answer. mn5llms `graders.py` + `report` produce the per-model table; t
 **Status (2026-12-23).** M0 and M1 are done (see the probe results and the end-to-end demo
 above). The container tool contract (slice 1 of M3) is on branch `feat/container-tool`: the MCP
 SDK validation fix, `aimip.mcp_check`, the contract test, `docs/container-tool.md`. M2 (grants) is
-in progress on branch `feat/tool-grants`: `aimip grant start|status|end` records a time-limited
+done on branch `feat/tool-grants`: `aimip grant start|status|end` records a time-limited
 budget in `$AIMIP_STATE/grants/`, `submit_approved` spends it for matching plans, uses go to
-`$AIMIP_STATE/audit.jsonl`; `cancel` still needs the tty approval. Still to do: M3 agent server and
-HTTP/SSE transport, M4 mn5llms tool-calling launch flags and agentic experiments, M5 two-node job
-template + pack skill + RULES carve-out.
+`$AIMIP_STATE/audit.jsonl`; `cancel` still needs the tty approval. M3's agent server is added on
+branch `feat/agent-serve`: `aimip agent-serve` serves `POST /v1/chat` and `GET /v1/health`
+(stdlib HTTP, bearer token, Host check, step/time/body caps, tool calls audited) and drives the
+same ten tools over an OpenAI-compatible model endpoint. Still to do: HTTP/SSE transport for
+`aimip mcp`, an HPC job wrapper that runs Qwen4 + `agent-serve` in one allocation, M4 mn5llms
+tool-calling launch flags and agentic experiments, M5 two-node job template + pack skill + RULES
+carve-out.
 
 ## Risks / open points
 

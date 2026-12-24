@@ -501,7 +501,7 @@ A monthly file of `ace2-era5` takes about 16 MB per member and month.
 | `aimip bundle -m <models> --out <dir>` | the image, the models' files and the source in one directory, for a cluster without internet ([installation](installation.md#clusters-without-internet-for-example-marenostrum-5)) |
 | `aimip doctor`, `aimip site show` | check the installation, show the settings |
 | `aimip lora info/scale …` | inspect or rescale a LoRA checkpoint |
-| `aimip chat`, `aimip ui`, `aimip mcp`, `aimip approve` | the assistant, the web interface, the MCP server, approvals ([console.md](console.md)) |
+| `aimip chat`, `aimip ui`, `aimip mcp`, `aimip agent-serve`, `aimip approve`, `aimip grant` | the assistant, the web interface, the MCP server, the HTTP agent server, approvals and grants ([console.md](console.md)) |
 | `aimip completion bash` | tab completion for your shell |
 
 Every non-interactive command (all except `chat`, `ui` and `mcp`) accepts `--json` for scripts: the result is printed as one JSON object.

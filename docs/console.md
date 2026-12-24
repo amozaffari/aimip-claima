@@ -67,6 +67,30 @@ walltime ≤ `--max-walltime`, a run is left and the grant has not ended or expi
 not consume a run); `cancel` still requires `aimip approve <prefix>`. Without a grant nothing
 changes.
 
+## Agent server (`aimip agent-serve`)
+
+`aimip agent-serve` exposes an HTTP chat API in which an OpenAI-compatible model (for example
+Qwen4 served by vLLM on a compute node) drives the same ten tools as `aimip mcp`:
+
+```bash
+aimip agent-serve --model-endpoint http://127.0.0.1:45125/v1 --model Qwen/Qwen4-35B-A3B \
+    --port 8080
+# prints AGENT_URL=... AGENT_TOKEN=...
+curl -s -H "Authorization: Bearer $AGENT_TOKEN" -H "Content-Type: application/json" \
+    -d '{"prompt": "Plan a one-year run of ace2-era5 starting 1979-01-01, named demo."}' \
+    http://127.0.0.1:8080/v1/chat
+```
+
+`POST /v1/chat` takes `{"prompt": "..."}` or `{"messages": [...]}` (`user`/`system` only) and
+returns `{"answer", "status", "steps", "tool_calls"}` (status `ok`, `step_limit` or `timeout`).
+`GET /v1/health` reports the model, endpoint and tool count. The server calls the model with the
+tools from `aimip mcp` (same schemas), runs returned tool calls in-process through `McpToolset`,
+audits every call and chat in `$AIMIP_STATE/audit.jsonl`, and bounds steps (`--max-steps`),
+tokens, body size, concurrent chats and wall time (`--timeout`). Approval rules are unchanged:
+`submit_approved` needs `aimip approve <digest>` or a matching `aimip grant`; `cancel` needs the
+tty approval. It binds `127.0.0.1` only (other addresses need `--allow-remote`) and requires a
+bearer token (generated unless `--token` is given).
+
 ## Web UI (`aimip ui`)
 
 ```bash

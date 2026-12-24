@@ -68,6 +68,24 @@ spends one run of the grant for a matching plan, and every use is written to
 `$AIMIP_STATE/audit.jsonl` — give the container the same `AIMIP_STATE` directory as the person
 who records the grant. `cancel` still needs the terminal approval.
 
+## Agent server inside the container
+
+The same image also carries `aimip agent-serve`, the HTTP chat API where an OpenAI-compatible
+model drives the tools (see [console.md](console.md#agent-server-aimip-agent-serve)):
+
+```bash
+ssh -N -L 45125:<mn5-compute-node>:45125 <login-host>          # reach the vLLM server
+docker run --rm -p 127.0.0.1:8080:8080 \
+  -v aimip-data:/data -v aimip-state:/state -v aimip-runs:/run-root \
+  -e AIMIP_SITE_CONFIG=/etc/aimip/site.json \
+  aimip-claima agent-serve --host 0.0.0.0 \
+  --model-endpoint http://host.docker.internal:45125/v1 --model Qwen/Qwen4-35B-A3B
+```
+
+`--host 0.0.0.0` is inside the container (publish the port on `127.0.0.1` only); pass
+`--allow-remote` there and keep the printed bearer token private. Submissions still go through
+`aimip approve` or a recorded `aimip grant`.
+
 ## Check the contract
 
 `aimip.mcp_check` speaks MCP to a freshly started `aimip mcp` over stdio with the standard

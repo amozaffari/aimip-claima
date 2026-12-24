@@ -125,6 +125,16 @@ def _grants_lock(dfd: int) -> Iterator[None]:
             os.close(fd)
 
 
+def record_audit_event(
+    state_dir: str | None, event: dict[str, Any], *, now_fn: Any = time.time
+) -> None:
+    """Append one JSON line to `$AIMIP_STATE/audit.jsonl` (`0600`, owned by the user).
+
+    Public entry point for other services (the agent server records tool calls and chats).
+    """
+    _audit(state_dir, event, now_fn=now_fn)
+
+
 def _iter_docs(dfd: int) -> list[dict[str, Any]]:
     docs: list[dict[str, Any]] = []
     for name in sorted(os.listdir(dfd)):

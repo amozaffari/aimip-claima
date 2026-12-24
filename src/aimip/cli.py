@@ -1592,6 +1592,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  submit <run-dir>    Validate and submit <run-dir>/job.sbatch (Slurm or local background).\n"
             "  approve <prefix>    Approve a pending MCP run/cancel proposal on /dev/tty.\n"
             "  grant start|status|end  Record, list or end a grant that lets MCP submit matching runs.\n"
+            "  agent-serve         Serve an HTTP chat API where an OpenAI-compatible model drives the aimip tools.\n"
             "  chat [args...]      Launch the interactive Gemini planning agent (API key or Vertex AI).\n"
             "  mcp [args...]       Start the stdio Model Context Protocol (MCP) server."
         ),
@@ -2323,6 +2324,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .ui import main as ui_main
 
         return int(ui_main(effective_argv[1:]) or 0)
+    if effective_argv[:1] == ["agent-serve"]:
+        from .agent_server import main as agent_server_main
+
+        return int(agent_server_main(effective_argv[1:]) or 0)
 
     parser = build_parser()
     args: argparse.Namespace | None = None
