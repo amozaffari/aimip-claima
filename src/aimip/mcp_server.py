@@ -5,6 +5,8 @@ Exposes ONLY allow-listed, input-validated service tools:
 No arbitrary shell/command/path execution tools exist. Any state-changing action (`submit_approved`
 or `cancel`) requires out-of-band human confirmation via `aimip approve <digest-prefix>` on `/dev/tty`,
 stored as a `0600` caller-owned file in `$AIMIP_STATE/approvals/` and consumed atomically by rename.
+`submit_approved` may instead spend one run of a recorded, time-limited grant that covers the plan
+(`aimip grant start ...`, `$AIMIP_STATE/grants/`, audited in `$AIMIP_STATE/audit.jsonl`).
 
 The `mcp` Python SDK is optional (`pip install 'aimip[mcp]'`).
 """
@@ -13,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+import secrets
 import sys
 import time
 from typing import Any
@@ -22,12 +25,16 @@ from .agent.tools import MAX_MEMBERS
 from .errors import AimipError, ApprovalError, ConfigError, ValidationError, enrich_error
 from .services import (
     TERMINAL_RUN_STATES,
+    Authorization,
     RunSpec,
     cancel as svc_cancel,
     cancel_digest_for,
+    consume_grant_for_action,
     consume_state_approval,
+    current_user,
     delete_state_proposal,
     has_state_approval,
+    hms_to_seconds,
     logs as svc_logs,
     ls as svc_ls,
     models as svc_models,
@@ -189,7 +196,7 @@ class McpToolset:
         }
 
     def submit_approved(self, digest: str) -> dict[str, Any]:
-        """Consume a single-use human approval created by `aimip approve <prefix>`, enforce prepare vs submit action, and execute.
+        """Consume a single-use human approval from `aimip approve <prefix>`, or one run of a matching `aimip grant`, enforce prepare vs submit action, and execute.
 
         - Step 1 (`proposal.action == 'prepare'` for staging models): consumes the prepare-only approval,
           stages/prepares the run directory (NEVER submitting), records the final `action='submit'` proposal
@@ -210,12 +217,7 @@ class McpToolset:
         spec = RunSpec.from_dict(raw_spec)
 
         if prop_action == "prepare":
-            auth = consume_state_approval(
-                digest,
-                expected_action="prepare",
-                state_dir=self.state_dir,
-                now_fn=self._now_fn,
-            )
+            auth = self._authorize(digest, "prepare", spec)
             delete_state_proposal(digest, state_dir=self.state_dir)
             prepared = svc_prepare(
                 spec,
@@ -256,12 +258,7 @@ class McpToolset:
                 ),
             }
 
-        auth = consume_state_approval(
-            digest,
-            expected_action="submit",
-            state_dir=self.state_dir,
-            now_fn=self._now_fn,
-        )
+        auth = self._authorize(digest, "submit", spec)
         delete_state_proposal(digest, state_dir=self.state_dir)
 
         prepared_run_dir = payload.get("prepared_run_dir")
@@ -284,6 +281,61 @@ class McpToolset:
             require_authorization=True,
         )
         return attempt.to_dict()
+
+    def _authorize(self, digest: str, action: str, spec: RunSpec) -> Authorization:
+        """Consume the tty approval for *digest*; failing that, spend one run of a matching grant."""
+        try:
+            return consume_state_approval(
+                digest,
+                expected_action=action,
+                state_dir=self.state_dir,
+                now_fn=self._now_fn,
+            )
+        except ApprovalError as exc:
+            if "No human approval found" not in str(exc):
+                raise
+            grant = consume_grant_for_action(
+                action=action,
+                digest=digest.strip().lower(),
+                state_dir=self.state_dir,
+                now_fn=self._now_fn,
+                **self._grant_plan_info(spec, action),
+            )
+            if grant is None:
+                raise
+            now_ts = float(self._now_fn())
+            return Authorization(
+                action=action,
+                digest=digest.strip().lower(),
+                user=current_user(),
+                issued_at=now_ts,
+                expires_at=now_ts + 600.0,
+                nonce=secrets.token_hex(16),
+                allow_download=bool(grant.get("allow_download")),
+            )
+
+    @staticmethod
+    def _grant_plan_info(spec: RunSpec, action: str) -> dict[str, Any]:
+        """Model, members, estimated walltime and run name to match a grant against."""
+        if action == "prepare":
+            return {
+                "model": spec.model,
+                "members": None,
+                "walltime_seconds": None,
+                "run_name": spec.name,
+            }
+        resolved = svc_plan(spec)
+        walltime: int | None = None
+        try:
+            walltime = hms_to_seconds(str(resolved.resources.get("time") or ""))
+        except ValidationError:
+            walltime = None
+        return {
+            "model": resolved.model,
+            "members": resolved.members,
+            "walltime_seconds": walltime,
+            "run_name": resolved.run_name,
+        }
 
     def status(self, run: str) -> dict[str, Any]:
         """Inspect status of a run by name or path."""

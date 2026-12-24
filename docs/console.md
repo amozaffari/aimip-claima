@@ -43,8 +43,29 @@ looks at.
 installed in the container image and by `install/install-native.sh` (from `container/requirements-agent.txt`); in a
 manual venv, install it from the checkout (`pip install -c container/constraints.txt -r container/requirements-agent.txt`).
 Runs proposed through MCP are approved in your terminal with
-`aimip approve <digest prefix>` (twice for models that prepare inputs). For running the image as an
-agent tool (mounts, MCP host configuration, smoke check), see [container-tool.md](container-tool.md).
+`aimip approve <digest prefix>` (twice for models that prepare inputs), or within a recorded grant (next section).
+For running the image as an agent tool (mounts, MCP host configuration, smoke check), see
+[container-tool.md](container-tool.md).
+
+### Grants for unattended submissions
+
+A person can record a time-limited budget so an MCP client can submit matching runs without a
+terminal prompt:
+
+```bash
+aimip grant start --models ace2-era5 --max-runs 2 --max-members 1 \
+    --max-walltime 02:00:00 --until 2026-12-31 [--allow-download] [--reason "..."]
+aimip grant status          # state, runs used, remaining, expiry
+aimip grant end <id|prefix|all>
+```
+
+`submit_approved` first uses a tty approval if one exists; otherwise it spends one run of a live
+grant that matches the plan: the model is in `--models`, `members` ≤ `--max-members`, estimated
+walltime ≤ `--max-walltime`, a run is left and the grant has not ended or expired. Grants live in
+`$AIMIP_STATE/grants/<id>.json` (`0600`) and every use is appended to `$AIMIP_STATE/audit.jsonl`
+(`0600`). Grants cover `submit_approved` (including the prepare step of two-step models, which does
+not consume a run); `cancel` still requires `aimip approve <prefix>`. Without a grant nothing
+changes.
 
 ## Web UI (`aimip ui`)
 

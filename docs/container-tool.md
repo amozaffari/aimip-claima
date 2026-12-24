@@ -60,6 +60,14 @@ An approval is one-use, expires after 10 minutes, and is refused if the plan cha
 container installation the submit command is shown for you to run on the host, because Slurm
 commands run outside the container ([console.md](console.md)).
 
+Instead of approving every digest at a terminal, a person can record a time-limited budget once
+(`aimip grant start --models ace2-era5 --max-runs 2 --max-members 1 --max-walltime 02:00:00
+--until 2026-12-31`; see
+[console.md](console.md#grants-for-unattended-submissions)). The agent's `submit_approved` then
+spends one run of the grant for a matching plan, and every use is written to
+`$AIMIP_STATE/audit.jsonl` — give the container the same `AIMIP_STATE` directory as the person
+who records the grant. `cancel` still needs the terminal approval.
+
 ## Check the contract
 
 `aimip.mcp_check` speaks MCP to a freshly started `aimip mcp` over stdio with the standard

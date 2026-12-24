@@ -28,6 +28,13 @@ from .cards import (
     render_show_card,
     sanitize_terminal_text,
 )
+from .grants import (
+    consume_grant_for_action,
+    end_grant,
+    hms_to_seconds,
+    list_grants,
+    start_grant,
+)
 from .core import (
     TERMINAL_RUN_STATES,
     cancel,
@@ -81,11 +88,16 @@ __all__ = [
     "canonical_json",
     "cite",
     "compute_plan_digest",
+    "consume_grant_for_action",
     "consume_state_approval",
     "current_user",
     "delete_state_proposal",
     "doctor",
+    "end_grant",
     "execute_tty_plan_flow",
+    "hms_to_seconds",
+    "list_grants",
+    "start_grant",
     "format_bytes",
     "has_state_approval",
     "load_experiment_yaml",

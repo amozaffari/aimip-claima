@@ -1282,6 +1282,57 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     return rc
 
 
+def _cmd_grant(args: argparse.Namespace) -> int:
+    from .services import end_grant, list_grants, start_grant
+
+    if args.grant_command == "start":
+        doc = start_grant(
+            models=args.models,
+            max_runs=args.max_runs,
+            max_members=args.max_members,
+            max_walltime=args.max_walltime,
+            until=args.until,
+            allow_download=args.allow_download,
+            reason=args.reason,
+            state_dir=args.state_dir,
+        )
+        if args.json:
+            return _emit_json_ok(doc)
+        print(f"GRANT={doc['grant_id']}")
+        print(f"  models:   {', '.join(doc['models'])}")
+        print(
+            f"  limits:   <= {doc['max_runs']} run(s), <= {doc['max_members']} member(s), "
+            f"<= {doc['max_walltime']} estimated walltime"
+        )
+        print(f"  until:    {doc['until_iso']}")
+        print(f"  download: {'allowed' if doc['allow_download'] else 'not allowed'}")
+        if doc.get("reason"):
+            print(f"  reason:   {doc['reason']}")
+        print(
+            "  MCP `submit_approved` may now spend this grant for matching plans; "
+            "`cancel` still needs `aimip approve <prefix>`."
+        )
+        return 0
+
+    if args.grant_command == "end":
+        docs = end_grant(args.grant, state_dir=args.state_dir)
+    else:
+        docs = list_grants(state_dir=args.state_dir)
+    if args.json:
+        return _emit_json_ok({"grants": docs})
+    if not docs:
+        print("No grants.")
+        return 0
+    for doc in docs:
+        state = "active" if doc.get("active") else ("ended" if doc.get("ended") else "expired")
+        print(
+            f"{doc['grant_id']}  {state:7s}  used {doc.get('runs_used', 0)}/{doc.get('max_runs')}  "
+            f"models={','.join(doc.get('models') or [])}  max_members={doc.get('max_members')}  "
+            f"max_walltime={doc.get('max_walltime')}  until={doc.get('until_iso')}"
+        )
+    return 0
+
+
 def _cmd_approve(args: argparse.Namespace) -> int:
     from .services import approve_state_proposal
 
@@ -1540,6 +1591,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Submission and interactive commands:\n"
             "  submit <run-dir>    Validate and submit <run-dir>/job.sbatch (Slurm or local background).\n"
             "  approve <prefix>    Approve a pending MCP run/cancel proposal on /dev/tty.\n"
+            "  grant start|status|end  Record, list or end a grant that lets MCP submit matching runs.\n"
             "  chat [args...]      Launch the interactive Gemini planning agent (API key or Vertex AI).\n"
             "  mcp [args...]       Start the stdio Model Context Protocol (MCP) server."
         ),
@@ -1950,6 +2002,75 @@ def build_parser() -> argparse.ArgumentParser:
     p_approve.add_argument("--state-dir", dest="state_dir", default=None, help="Override $AIMIP_STATE directory.")
     p_approve.add_argument("--json", action="store_true", help="Emit JSON output.")
 
+    # 8c2. `aimip grant {start,status,end}` — time-limited grant for unattended MCP submissions
+    p_grant = subparsers.add_parser(
+        "grant",
+        help="Record or manage a time-limited grant that lets MCP submit matching runs without the tty prompt.",
+    )
+    grant_sub = p_grant.add_subparsers(
+        dest="grant_command",
+        required=True,
+        parser_class=_AimipArgumentParser,
+    )
+    p_grant_start = grant_sub.add_parser(
+        "start",
+        help="Record a grant: which models, how many runs, largest ensemble, longest walltime, until when.",
+    )
+    p_grant_start.add_argument(
+        "--models",
+        required=True,
+        help="Comma-separated model ids the grant covers, e.g. ace2-era5,ace2s-shield-plus.",
+    )
+    p_grant_start.add_argument(
+        "--max-runs",
+        dest="max_runs",
+        type=int,
+        required=True,
+        help="Maximum number of runs the grant may submit.",
+    )
+    p_grant_start.add_argument(
+        "--max-members",
+        dest="max_members",
+        type=int,
+        default=1,
+        help="Largest ensemble size allowed (default 1).",
+    )
+    p_grant_start.add_argument(
+        "--max-walltime",
+        dest="max_walltime",
+        required=True,
+        help="Longest allowed estimated walltime per run, HH:MM:SS.",
+    )
+    p_grant_start.add_argument(
+        "--until",
+        required=True,
+        help="When the grant ends: YYYY-MM-DD (end of that day) or an ISO datetime.",
+    )
+    p_grant_start.add_argument(
+        "--allow-download",
+        dest="allow_download",
+        action="store_true",
+        help="Also allow staging/downloading missing inputs for runs covered by the grant.",
+    )
+    p_grant_start.add_argument("--reason", default="", help="Free-text note recorded with the grant.")
+    p_grant_start.add_argument("--state-dir", dest="state_dir", default=None, help="Override $AIMIP_STATE directory.")
+    p_grant_start.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_grant_status = grant_sub.add_parser(
+        "status",
+        help="Show recorded grants with their state, runs used and expiry.",
+    )
+    p_grant_status.add_argument("--state-dir", dest="state_dir", default=None, help="Override $AIMIP_STATE directory.")
+    p_grant_status.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_grant_end = grant_sub.add_parser(
+        "end",
+        help="End a grant now (grant id, a unique id prefix, or 'all').",
+    )
+    p_grant_end.add_argument("grant", help="Grant id, a unique id prefix, or 'all'.")
+    p_grant_end.add_argument("--state-dir", dest="state_dir", default=None, help="Override $AIMIP_STATE directory.")
+    p_grant_end.add_argument("--json", action="store_true", help="Emit JSON output.")
+
     # 8d. `aimip completion {bash,zsh}`
     p_comp = subparsers.add_parser(
         "completion",
@@ -2284,6 +2405,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return _cmd_doctor(args)
             if args.command == "approve":
                 return _cmd_approve(args)
+            if args.command == "grant":
+                return _cmd_grant(args)
             if args.command == "completion":
                 return _cmd_completion(args)
             if args.command == "setup":

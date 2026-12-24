@@ -147,6 +147,15 @@ the final answer. mn5llms `graders.py` + `report` produce the per-model table; t
 | M4 | vLLM tool-calling launch flags + mn5llms agentic experiment mode | tool-use run in YAML, graded report for ≥2 models | 1–2 days |
 | M5 | 2-node job template + pack skill + RULES/docs updates | one sbatch starts node A + node B; a tunnel + curl completes an end-to-end experiment plan | 1 day |
 
+**Status (2026-12-23).** M0 and M1 are done (see the probe results and the end-to-end demo
+above). The container tool contract (slice 1 of M3) is on branch `feat/container-tool`: the MCP
+SDK validation fix, `aimip.mcp_check`, the contract test, `docs/container-tool.md`. M2 (grants) is
+in progress on branch `feat/tool-grants`: `aimip grant start|status|end` records a time-limited
+budget in `$AIMIP_STATE/grants/`, `submit_approved` spends it for matching plans, uses go to
+`$AIMIP_STATE/audit.jsonl`; `cancel` still needs the tty approval. Still to do: M3 agent server and
+HTTP/SSE transport, M4 mn5llms tool-calling launch flags and agentic experiments, M5 two-node job
+template + pack skill + RULES carve-out.
+
 ## Risks / open points
 
 - **Tool parser support for Qwen4/Inkling** on the nightly rootfs is unknown; and Inkling emits
