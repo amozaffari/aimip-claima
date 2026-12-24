@@ -155,7 +155,13 @@ budget in `$AIMIP_STATE/grants/`, `submit_approved` spends it for matching plans
 `$AIMIP_STATE/audit.jsonl`; `cancel` still needs the tty approval. M3's agent server is added on
 branch `feat/agent-serve`: `aimip agent-serve` serves `POST /v1/chat` and `GET /v1/health`
 (stdlib HTTP, bearer token, Host check, step/time/body caps, tool calls audited) and drives the
-same ten tools over an OpenAI-compatible model endpoint. Still to do: HTTP/SSE transport for
+same ten tools over an OpenAI-compatible model endpoint. Probed on MN5 with Qwen4 in one
+allocation (job 50536141): `aimip agent-serve` came up with `tools=10`, the model called `plan`
+twice through `POST /v1/chat`, audit recorded `agent_chat` + 2 `agent_tool_call`, status ok; the
+`plan` tool itself refused the probe run-root (needed `site init --trusted-group-parent
+/gpfs/projects/bsc32`, fixed in `tools/probes/agentic-mn5/agent_serve_qwen4.sbatch`). A venv for
+aimip on MN5 lives at `/gpfs/projects/bsc32/$USER/venvs/aimip-serve` (editable install of the
+remote repo copy + `container/requirements-agent.txt`). Still to do: HTTP/SSE transport for
 `aimip mcp`, an HPC job wrapper that runs Qwen4 + `agent-serve` in one allocation, M4 mn5llms
 tool-calling launch flags and agentic experiments, M5 two-node job template + pack skill + RULES
 carve-out.
